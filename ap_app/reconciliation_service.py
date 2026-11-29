@@ -144,7 +144,13 @@ def sync_due_report_invoice_reconciliation(document_result, matched_bill=None):
 
     target_row.invoice_scanned = True
     target_row.invoice_reconciliation_status = _map_document_to_due_report_reco_status(document_result.reconciliation_status)
-    target_row.reconciliation_details = document_result.reconciliation_details or {}
+    target_row.reconciliation_details = dict(document_result.reconciliation_details or {})
+    target_row.reconciliation_details['document_id'] = document_result.id
+    if document_result.batch.uploaded_by:
+        target_row.reconciliation_details['scanned_by'] = {
+            'id': document_result.batch.uploaded_by_id,
+            'name': document_result.batch.uploaded_by.get_full_name() or document_result.batch.uploaded_by.username,
+        }
     reconciliation_flag_fields = (
         'invoice_number_matches', 'payable_amount_matches', 'goods_value_matches',
         'tax_amount_matches', 'tax_type_matches', 'vendor_gst_matches',

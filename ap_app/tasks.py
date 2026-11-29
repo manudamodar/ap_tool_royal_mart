@@ -32,6 +32,38 @@ GSTIN_REGEX = re.compile(r"\b\d{2}[A-Z]{5}\d{4}[A-Z][A-Z0-9]Z[A-Z0-9]\b", re.IGN
 HSN_SAC_CODE_REGEX = re.compile(r"\b\d{4,8}\b")
 
 
+def _grounded_tax_summary(text):
+    """Read a complete HSN total row and printed grand total when unambiguous."""
+    text = text or ''
+    tax_heading = re.search(r'(?i)HSN\s*/\s*SAC\s*\n\s*Taxable\s+Value', text)
+    grand = re.search(r'(?im)^\s*Total\s*\n(?:[^\n]*\n){0,3}?\s*₹\s*([\d,]+\.\d{2})\b', text)
+    if not tax_heading or not grand:
+        return None
+    section = text[tax_heading.end():]
+    row = re.search(r'(?im)^\s*Total\s*\n\s*([\d,]+\.\d{2})\s*\n\s*([\d,]+\.\d{2})\s*\n\s*([\d,]+\.\d{2})\s+([\d,]+\.\d{2})\b', section)
+    if not row:
+        return None
+    values = [Decimal(value.replace(',', '')) for value in (*row.groups(), grand.group(1))]
+    goods, cgst, sgst, tax, total = values
+    if abs(cgst + sgst - tax) > Decimal('1.00') or abs(goods + tax - total) > Decimal('1.00'):
+        return None
+    return {'taxable_value': str(goods), 'total_cgst': str(cgst), 'total_sgst': str(sgst),
+            'total_tax': str(tax), 'invoice_total': str(total), 'amount_due': str(total)}
+
+
+def _summary_values_in_ocr(summary, text):
+    seen = {Decimal(token.replace(',', '')) for token in re.findall(r'(?<![\w.])\d[\d,]*\.\d{2}(?!\d)', text or '')}
+    for field in ('taxable_value', 'invoice_total', 'amount_due'):
+        value = summary.get(field)
+        if value not in (None, ''):
+            try:
+                if Decimal(str(value).replace(',', '')) not in seen:
+                    return False
+            except InvalidOperation:
+                return False
+    return True
+
+
 def _normalize_whitespace(value):
     if value is None:
         return None
@@ -607,11 +639,13 @@ def get_next_azure_credential():
     AZURE_CREDENTIALS_INDEX = (AZURE_CREDENTIALS_INDEX + 1) % len(AZURE_CREDENTIALS)
     return credential
 
-def extract_data_from_image(file_path, endpoint, key):
+def extract_data_from_image(file_path, endpoint, key, extraction_audit=None):
     """
     Extract invoice text with Azure Computer Vision and invoice fields with OpenAI.
     """
     try:
+        if extraction_audit is None:
+            extraction_audit = {}
         # Keep imports local so workers that do not run OCR can still import tasks.
         from langchain_core.messages import HumanMessage
         from langchain_openai import ChatOpenAI
@@ -632,6 +666,7 @@ def extract_data_from_image(file_path, endpoint, key):
                 extracted_text = (ocr_result.content or "").strip()
                 if not extracted_text:
                     raise ValueError("No text extracted from document")
+                extraction_audit['ocr_text'] = extracted_text
                 break
             except Exception:
                 if attempt == ocr_max_retries - 1:
@@ -651,6 +686,7 @@ def extract_data_from_image(file_path, endpoint, key):
         if not openai_api_key:
             raise ValueError("OPENAI_API_KEY is not configured")
         model_name = configured_openai_value("OPENAI_MODEL", "gpt-4o-mini")
+        extraction_audit['llm'] = {'model': model_name, 'responses': []}
 
         prompt = """
 You are an expert invoice data extraction specialist. Your task is to carefully analyze the provided invoice text and extract ALL information with high precision.
@@ -737,7 +773,9 @@ IMPORTANT REMINDERS:
 - Invoice-level totals must be copied from the invoice summary/total section and must not be derived from or distributed across line items when printed totals are available
 - Keep invoice-level totals separate from item-level amounts
 - Extract ALL items, not just the first one
-- Calculate missing values when possible using available data
+- Copy each item quantity, rate and amount from the invoice; do not invent or calculate line-item values
+- Use null for fields that cannot be read reliably; do not guess missing values
+- For multipage invoices, use the final printed invoice summary and retain every page's line items
 - Clean all numeric values (remove commas, symbols)
 - Think through the invoice structure before extracting
 - Keep invoice-level tax only in the invoice-level total tax fields
@@ -766,15 +804,21 @@ Now analyze this invoice text:
             model=model_name,
             openai_api_key=openai_api_key,
             temperature=0.1,
-            max_tokens=4000,
+            max_tokens=12000,
             timeout=120,
             max_retries=1,
         )
         for attempt in range(3):
             try:
                 response = llm.invoke([HumanMessage(content=prompt + extracted_text)])
+                response_text = response.content if hasattr(response, 'content') else str(response)
+                extraction_audit['llm']['responses'].append({
+                    'stage': 'invoice_extraction', 'attempt': attempt + 1,
+                    'content': response_text,
+                    'finish_reason': (getattr(response, 'response_metadata', None) or {}).get('finish_reason'),
+                })
                 invoice_json = validated_json(
-                    response.content if hasattr(response, "content") else str(response)
+                    response_text
                 )
                 break
             except Exception:
@@ -792,6 +836,57 @@ Now analyze this invoice text:
                 return None
             match = re.search(r"-?\d[\d,]*(?:\.\d+)?", str(value))
             return float(match.group(0).replace(",", "")) if match else None
+
+        def summary_difference(summary):
+            goods = number(summary.get('taxable_value'))
+            tax = number(summary.get('total_tax'))
+            if tax is None:
+                components = [number(summary.get(key)) for key in ('total_cgst', 'total_sgst', 'total_igst')]
+                tax = sum(value or 0 for value in components) if any(value is not None for value in components) else None
+            total = number(summary.get('invoice_total'))
+            if total is None:
+                total = number(summary.get('amount_due'))
+            if goods is None or tax is None or total is None:
+                return None
+            charges = number(summary.get('other_charges')) or 0
+            rounding = number(summary.get('round_off')) or 0
+            return abs(goods + tax + charges + rounding - total)
+
+        grounded_summary = _grounded_tax_summary(extracted_text)
+        if grounded_summary:
+            invoice_json.update(grounded_summary)
+            logger.info('Used OCR-grounded HSN totals and grand total for %s', file_path)
+        original_difference = summary_difference(invoice_json)
+        if not grounded_summary and ((original_difference is not None and original_difference > 1.00) or not _summary_values_in_ocr(invoice_json, extracted_text)):
+            try:
+                summary_prompt = (
+                    'Re-read the invoice OCR text below and extract only its printed invoice-level summary. '
+                    'Return a JSON object with taxable_value (after any discount), subtotal, discount, '
+                    'total_cgst, total_sgst, total_igst, total_tax, other_charges, round_off, '
+                    'invoice_total and amount_due. Use null when a value is not legible. '
+                    'Check whether taxable_value + total_tax + other_charges + round_off is close to '
+                    'invoice_total; account for discounts and other printed adjustments. '
+                    'Never invent values merely to make the arithmetic agree. OCR text:\n' + extracted_text
+                )
+                response = llm.invoke([HumanMessage(content=summary_prompt)])
+                raw = response.content if hasattr(response, 'content') else str(response)
+                extraction_audit['llm']['responses'].append({
+                    'stage': 'summary_reextraction', 'attempt': 1, 'content': raw,
+                    'finish_reason': (getattr(response, 'response_metadata', None) or {}).get('finish_reason'),
+                })
+                cleaned = re.sub(r'```(?:json)?\s*|```', '', raw, flags=re.IGNORECASE).strip()
+                candidate = json.loads(cleaned)
+                candidate_difference = summary_difference(candidate) if isinstance(candidate, dict) else None
+                if candidate_difference is not None and candidate_difference <= 1.00 and _summary_values_in_ocr(candidate, extracted_text):
+                    for field in ('taxable_value', 'subtotal', 'discount', 'total_cgst', 'total_sgst',
+                                  'total_igst', 'total_tax', 'other_charges', 'round_off', 'invoice_total', 'amount_due'):
+                        if candidate.get(field) not in (None, ''):
+                            invoice_json[field] = candidate[field]
+                    logger.info('Invoice summary re-extraction passed consistency check for %s', file_path)
+                else:
+                    logger.warning('Invoice summary remains inconsistent after re-extraction for %s', file_path)
+            except Exception:
+                logger.warning('Invoice summary re-extraction failed for %s; retaining original values', file_path, exc_info=True)
 
         def gstin(value):
             match = GSTIN_REGEX.search(str(value or ""))
@@ -842,10 +937,15 @@ Now analyze this invoice text:
             derived_tax = total_amount - goods_value - other_charges - round_off
             summary_is_inconsistent = (
                 tax_amount is None
-                or abs((goods_value + tax_amount + other_charges + round_off) - total_amount) > 0.01
+                or abs((goods_value + tax_amount + other_charges + round_off) - total_amount) > 1.00
             )
-            if derived_tax >= 0 and summary_is_inconsistent:
+            if tax_amount is None and derived_tax >= 0 and summary_is_inconsistent:
                 tax_amount = round(derived_tax, 2)
+            elif tax_amount is not None and summary_is_inconsistent:
+                logger.warning(
+                    'Invoice summary totals are inconsistent for %s: goods=%s tax=%s total=%s; preserving extracted tax for manual review',
+                    file_path, goods_value, tax_amount, total_amount,
+                )
         if total_amount is None and goods_value is not None and tax_amount is not None:
             total_amount = goods_value + tax_amount
 
@@ -1060,6 +1160,7 @@ def process_ocr_batch(batch_id, folder_path):
                 document_result = None # Initialize document_result
                 extracted_data = None
                 extracted_text = None
+                extraction_audit = {}
                 try:
                     # Get next credential set in round-robin
                     credential = get_next_azure_credential()
@@ -1067,7 +1168,7 @@ def process_ocr_batch(batch_id, folder_path):
                     current_key = credential['key']
                     
                     # Perform actual OCR logic here using Azure Form Recognizer
-                    extracted_data, extracted_text = extract_data_from_image(file_path, current_endpoint, current_key)
+                    extracted_data, extracted_text = extract_data_from_image(file_path, current_endpoint, current_key, extraction_audit=extraction_audit)
 
                     # Phase 3: Persistence & Cleanup
                     # 1. Save to DB (initially with PENDING reconciliation status)
@@ -1075,6 +1176,7 @@ def process_ocr_batch(batch_id, folder_path):
                         batch=batch,
                         original_filename=file_name,
                         extracted_text=extracted_text,
+                        llm_extraction_audit=extraction_audit.get('llm'),
                         parsed_data=extracted_data,
                         reconciliation_status=ReconciliationStatus.PENDING # Set initial status
                     )
@@ -1114,7 +1216,8 @@ def process_ocr_batch(batch_id, folder_path):
                         DocumentResult.objects.create(
                             batch=batch,
                             original_filename=file_name,
-                            extracted_text=extracted_text,
+                            extracted_text=extracted_text or extraction_audit.get('ocr_text'),
+                            llm_extraction_audit=extraction_audit.get('llm'),
                             parsed_data=extracted_data or {},
                             reconciliation_status=ReconciliationStatus.MANUAL_REVIEW,
                             reconciliation_details={

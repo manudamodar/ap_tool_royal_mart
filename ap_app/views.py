@@ -5,6 +5,7 @@ import msal
 import logging
 import requests
 import base64
+from decimal import Decimal, InvalidOperation
 from django.conf import settings
 from django.shortcuts import redirect
 from django.http import JsonResponse, HttpResponse
@@ -30,12 +31,92 @@ from .models import (
     PaymentFileReviewEvent,
 )
 from .tasks import invoice_row_to_bill, process_ocr_batch
-from .payment_file_service import create_payment_file_record, build_payment_file_rows, generate_payment_file_content, generate_payment_file_xlsx
+from .payment_file_service import calculate_payment_amount_details, create_payment_file_record, build_payment_file_rows, generate_payment_file_content, generate_payment_file_xlsx
+from .master_data_utils import get_active_cash_discount_master
 from .truebooks_payment_service import approve_bill, create_central_payment, TrueBooksPaymentError
 from .ap_review_service import compare_bank_file
 from .reconciliation_service import build_bill_lookup, match_bill, apply_reconciliation, sync_due_report_invoice_reconciliation
 
 logger = logging.getLogger(__name__)
+
+DECIMAL_REVIEW_FIELDS = {
+    'payable_amount': ('Payable amount', 'payable_amount', 'payable_amount'),
+    'goods_value': ('Goods value', 'goods_value', 'goods_value'),
+    'tax_amount': ('Tax amount', 'tax_amount', 'tax_amount'),
+}
+DECIMAL_REVIEW_MAX_DIFFERENCE = Decimal('1.00')
+
+
+def _decimal_value(value):
+    if value in (None, '') or isinstance(value, bool):
+        return None
+    try:
+        return Decimal(str(value).replace(',', '').replace('₹', '').strip())
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+
+
+def _reconciliation_error_summary(row):
+    details = row.reconciliation_details or {}
+    checks = details.get('checks') or {}
+    values = details.get('values') or {}
+    ocr = values.get('ocr') or {}
+    due = values.get('due_report') or {}
+    failed_checks = details.get('failed_checks') or [name for name, passed in checks.items() if passed is False]
+    reasons = []
+    decimal_differences = {}
+    labels = {
+        'invoice_number': 'Invoice number differs', 'vendor_gst': 'Vendor GST differs',
+        'vendor_master': 'Vendor GST is not in Vendor Master', 'store_gst': 'Store GST differs',
+        'store_master': 'Store GST is not in Store Master', 'tax_type': 'Tax type differs',
+    }
+    for check_name in failed_checks:
+        if check_name in DECIMAL_REVIEW_FIELDS:
+            label, ocr_key, due_key = DECIMAL_REVIEW_FIELDS[check_name]
+            ocr_value = _decimal_value(ocr.get(ocr_key))
+            due_value = _decimal_value(due.get(due_key))
+            if ocr_value is None or due_value is None:
+                reasons.append(f'{label} is missing in the scanned invoice or due report')
+                continue
+            difference = ocr_value - due_value
+            decimal_differences[check_name] = abs(difference)
+            direction = 'higher' if difference > 0 else 'lower'
+            reasons.append(f'{label} differs by ₹{abs(difference):.2f} (scanned ₹{ocr_value:.2f}, report ₹{due_value:.2f}; scanned is {direction})')
+        else:
+            reasons.append(labels.get(check_name, f'{check_name.replace("_", " ").title()} differs'))
+    decimal_only = bool(failed_checks) and all(
+        name in DECIMAL_REVIEW_FIELDS and name in decimal_differences
+        and Decimal('0.01') < decimal_differences[name] <= DECIMAL_REVIEW_MAX_DIFFERENCE
+        for name in failed_checks
+    )
+    return reasons, decimal_only
+
+
+def _normalized_match_value(value):
+    return re.sub(r'[^A-Z0-9]', '', str(value or '').upper())
+
+
+def _scanned_document_map():
+    """Return the newest OCR document linked to each due-report row."""
+    rows = list(DueReportInvoiceWise.objects.all())
+    by_unique_id = {str(row.bill_unique_id): row.id for row in rows if row.bill_unique_id}
+    by_invoice_gst = {
+        (_normalized_match_value(row.invoice_no), _normalized_match_value(row.gst_number)): row.id
+        for row in rows if row.invoice_no and row.gst_number
+    }
+    linked = {}
+    documents = DocumentResult.objects.select_related('batch__uploaded_by').order_by('-processed_at')
+    for document in documents:
+        bill = document.matched_bill_data or {}
+        row_id = by_unique_id.get(str(bill.get('billUniqueId') or ''))
+        if not row_id:
+            row_id = by_invoice_gst.get((
+                _normalized_match_value(bill.get('invoiceNo') or (document.parsed_data or {}).get('invoice_number')),
+                _normalized_match_value(bill.get('partyGSTNo') or (document.parsed_data or {}).get('vendor_gst_number')),
+            ))
+        if row_id and row_id not in linked:
+            linked[row_id] = document
+    return linked
 
 """Due-report data is fetched from GetBills and stored invoice-wise."""
 
@@ -734,15 +815,12 @@ def get_document_ocr_data(request, document_id):
     
     try:
         document = DocumentResult.objects.get(pk=document_id)
-        # Ensure the user owns the batch this document belongs to
-        if document.batch.uploaded_by != request.user:
-            return JsonResponse({"error": "Forbidden"}, status=403)
-            
         return JsonResponse({
             "document_id": document.id,
             "original_filename": document.original_filename,
             "parsed_data": document.parsed_data,
             "extracted_text": document.extracted_text,
+            "llm_extraction_audit": document.llm_extraction_audit,
             "reconciliation_status": document.reconciliation_status,
             "reconciliation_details": document.reconciliation_details,
             "matched_bill_data": document.matched_bill_data,
@@ -768,10 +846,6 @@ def update_document_data(request, document_id):
     try:
         document = DocumentResult.objects.get(pk=document_id)
         
-        # Verify ownership
-        if document.batch.uploaded_by != request.user:
-            return JsonResponse({"error": "Forbidden"}, status=403)
-
         data = json.loads(request.body)
         updates = data.get('updates', {})
         
@@ -905,6 +979,18 @@ def get_bills(request):
     search_query = (request.GET.get('q') or '').strip()
     store_filter = (request.GET.get('store') or '').strip()
     reconciliation_status_filter = (request.GET.get('status') or '').strip().upper()
+    error_filter = (request.GET.get('error_filter') or '').strip().upper()
+    scanned_by_parameter = request.GET.get('scanned_by')
+    scanned_by_filter = (scanned_by_parameter or 'ALL').strip().upper()
+    document_by_row_id = _scanned_document_map()
+    if scanned_by_filter == 'ME':
+        my_row_ids = [
+            row_id for row_id, document in document_by_row_id.items()
+            if document.batch.uploaded_by_id == request.user.id
+        ]
+        base_invoice_rows = base_invoice_rows.filter(id__in=my_row_ids)
+    elif scanned_by_parameter is not None and scanned_by_filter == 'ALL':
+        base_invoice_rows = base_invoice_rows.filter(id__in=document_by_row_id.keys())
     if search_query:
         base_invoice_rows = base_invoice_rows.filter(
             Q(invoice_no__icontains=search_query)
@@ -939,6 +1025,8 @@ def get_bills(request):
             output_field=IntegerField(),
         )
     ).order_by('reconciliation_priority', '-created_at', '-id')
+    if error_filter == 'DECIMAL_ONLY':
+        invoice_rows = [row for row in invoice_rows if _reconciliation_error_summary(row)[1]]
     page_number = request.GET.get('page', 1)
     try:
         page_size = min(100, max(1, int(request.GET.get('page_size', 100))))
@@ -975,8 +1063,12 @@ def get_bills(request):
     ).select_related('payment_file').order_by('updated_at')
     latest_rejection_by_invoice = {link.invoice_id: link for link in rejected_links}
     bills = []
+    discount_master = get_active_cash_discount_master()
     for row in invoice_rows:
         rejection_link = latest_rejection_by_invoice.get(row.id)
+        error_reasons, decimal_only_error = _reconciliation_error_summary(row)
+        linked_document = document_by_row_id.get(row.id)
+        payment_amounts = calculate_payment_amount_details(row, master_record=discount_master)
         bills.append({
                     'id': row.id,
                     'tran_year': row.tran_year,
@@ -993,6 +1085,11 @@ def get_bills(request):
                     'invoice_date': row.invoice_date,
                     'bill_amount': row.bill_amount,
                     'payable': row.payable,
+                    'payable_before_discount': payment_amounts['payable_before_discount'],
+                    'cash_discount_percentage': payment_amounts['cash_discount_percentage'],
+                    'cash_discount_amount': payment_amounts['discount_amount'],
+                    'payable_after_discount': payment_amounts['amount_after_discount'],
+                    'cash_discount_match_found': payment_amounts['cash_discount_match_found'],
                     'expense_ledger': row.expense_ledger,
                     'goods_value': row.goods_value,
                     'tax_amount': row.tax_amount,
@@ -1032,6 +1129,14 @@ def get_bills(request):
                     'store_gst_matches': row.store_gst_matches,
                     'store_master_verified': row.store_master_verified,
                     'reconciliation_details': row.reconciliation_details,
+                    'error_reasons': error_reasons,
+                    'decimal_only_error': decimal_only_error,
+                    'document_id': linked_document.id if linked_document else None,
+                    'scanned_by': ({
+                        'id': linked_document.batch.uploaded_by_id,
+                        'name': linked_document.batch.uploaded_by.get_full_name() or linked_document.batch.uploaded_by.username,
+                        'is_me': linked_document.batch.uploaded_by_id == request.user.id,
+                    } if linked_document and linked_document.batch.uploaded_by else None),
                     'is_acknowledged': row.is_acknowledged,
                     'payment_reference_number': row.payment_reference_number,
                     'is_payment_file_created': row.id in active_invoice_ids,
@@ -1075,10 +1180,110 @@ def get_bills(request):
             "q": search_query,
             "store": store_filter,
             "status": reconciliation_status_filter,
+            "error_filter": error_filter,
+            "scanned_by": scanned_by_filter if scanned_by_parameter is not None else '',
             "stores": store_options,
         },
         "data": bills,
     })
+
+
+@csrf_exempt
+def accept_decimal_reconciliation_errors(request):
+    if not request.user.is_authenticated:
+        return JsonResponse({'error': 'Unauthorized'}, status=401)
+    if request.method != 'POST':
+        return JsonResponse({'error': 'Method not allowed'}, status=405)
+    try:
+        payload = json.loads(request.body or '{}')
+        row_ids = list(dict.fromkeys(payload.get('invoice_ids') or []))
+        if payload.get('accept_all') is True:
+            candidates = [row for row in DueReportInvoiceWise.objects.all() if _reconciliation_error_summary(row)[1]]
+            if str(payload.get('scanned_by') or '').upper() == 'ME':
+                document_map = _scanned_document_map()
+                candidates = [
+                    row for row in candidates
+                    if document_map.get(row.id) and document_map[row.id].batch.uploaded_by_id == request.user.id
+                ]
+            row_ids = [row.id for row in candidates]
+    except (json.JSONDecodeError, TypeError):
+        return JsonResponse({'error': 'Invalid JSON'}, status=400)
+    if not row_ids:
+        return JsonResponse({'error': 'Select at least one decimal-only invoice'}, status=400)
+
+    accepted, skipped, affected_batch_ids = [], [], set()
+    with transaction.atomic():
+        rows = {row.id: row for row in DueReportInvoiceWise.objects.select_for_update().filter(id__in=row_ids)}
+        candidate_documents = list(DocumentResult.objects.select_for_update().filter(
+            reconciliation_status=ReconciliationStatus.MANUAL_REVIEW
+        ).order_by('-processed_at'))
+        for raw_id in row_ids:
+            try:
+                row_id = int(raw_id)
+            except (TypeError, ValueError):
+                skipped.append({'id': raw_id, 'reason': 'Invalid invoice ID'})
+                continue
+            row = rows.get(row_id)
+            if not row:
+                skipped.append({'id': row_id, 'reason': 'Invoice not found'})
+                continue
+            _, decimal_only = _reconciliation_error_summary(row)
+            if not decimal_only:
+                skipped.append({'id': row_id, 'reason': 'Non-decimal errors exist or a difference exceeds ₹1.00'})
+                continue
+
+            document = next((doc for doc in candidate_documents if (
+                (row.bill_unique_id and str((doc.matched_bill_data or {}).get('billUniqueId') or '') == str(row.bill_unique_id))
+                or (str((doc.matched_bill_data or {}).get('invoiceNo') or '').strip().upper() == str(row.invoice_no or '').strip().upper()
+                    and str((doc.matched_bill_data or {}).get('partyGSTNo') or '').strip().upper() == str(row.gst_number or '').strip().upper())
+            )), None)
+            if not document:
+                skipped.append({'id': row_id, 'reason': 'Linked scanned document not found'})
+                continue
+
+            failed_checks = (row.reconciliation_details or {}).get('failed_checks') or []
+            parsed = dict(document.parsed_data or {})
+            changes = {}
+            field_map = {
+                'payable_amount': ('total_amount', row.payable),
+                'goods_value': ('goods_value', row.goods_value),
+                'tax_amount': ('tax_amount', row.tax_amount),
+            }
+            for check_name in failed_checks:
+                field_name, report_value = field_map[check_name]
+                changes[field_name] = {'old': parsed.get(field_name), 'new': report_value}
+                parsed[field_name] = report_value
+            document.parsed_data = parsed
+            document.audit_trail = list(document.audit_trail or []) + [{
+                'timestamp': timezone.now().isoformat(), 'action': 'Bulk Decimal Correction',
+                'user_name': request.user.get_full_name() or request.user.username,
+                'user_email': request.user.email,
+                'details': 'Accepted due-report values for decimal-only reconciliation differences.',
+                'changes': changes,
+            }]
+            document.save(update_fields=['parsed_data', 'audit_trail'])
+            matched_bill = invoice_row_to_bill(row)
+            apply_reconciliation(document, parsed, matched_bill)
+            if document.reconciliation_status == ReconciliationStatus.VERIFIED:
+                document.reconciliation_status = ReconciliationStatus.MANUALLY_VERIFIED
+                details = document.reconciliation_details or {}
+                details['message'] = 'Decimal-only differences bulk accepted against due-report values.'
+                document.reconciliation_details = details
+                document.save(update_fields=['reconciliation_status', 'reconciliation_details'])
+                sync_due_report_invoice_reconciliation(document, matched_bill=matched_bill)
+                accepted.append(row_id)
+                affected_batch_ids.add(document.batch_id)
+            else:
+                skipped.append({'id': row_id, 'reason': 'Reconciliation still has unresolved errors'})
+
+        for batch in OCRBatch.objects.select_for_update().filter(batch_id__in=affected_batch_ids):
+            has_unverified = batch.documents.exclude(
+                reconciliation_status__in=[ReconciliationStatus.VERIFIED, ReconciliationStatus.MANUALLY_VERIFIED]
+            ).exists()
+            batch.status = BatchStatus.MANUAL_REVIEW if has_unverified else BatchStatus.COMPLETED
+            batch.save(update_fields=['status'])
+
+    return JsonResponse({'status': 'success', 'accepted_ids': accepted, 'accepted_count': len(accepted), 'skipped': skipped})
 
 
 def _get_payment_file_status(payment_file):
@@ -1599,8 +1804,11 @@ def central_payment(request):
 
         payable_invoice_rows = []
         failed_invoices = []
+        payment_amount_snapshots = {}
+        discount_master = get_active_cash_discount_master()
         for invoice_row in invoice_rows:
             try:
+                payment_amounts = calculate_payment_amount_details(invoice_row, master_record=discount_master)
                 # A stored central-payment reference implies acknowledgement
                 # succeeded; repair reset/legacy rows without another API call.
                 if invoice_row.payment_reference_number and not invoice_row.is_acknowledged:
@@ -1623,7 +1831,10 @@ def central_payment(request):
                     with transaction.atomic():
                         locked_row = DueReportInvoiceWise.objects.select_for_update().get(pk=invoice_row.pk)
                         if not locked_row.payment_reference_number:
-                            locked_row.payment_reference_number = create_central_payment(locked_row)
+                            locked_row.payment_reference_number = create_central_payment(
+                                locked_row,
+                                amount=payment_amounts['amount_after_discount'],
+                            )
                             locked_row.save(update_fields=['payment_reference_number'])
                             logger.info(
                                 'Stored TrueBooks payment reference: invoice_id=%s invoice_no=%s hoVoucherNo=%s',
@@ -1634,6 +1845,14 @@ def central_payment(request):
                         invoice_row = locked_row
 
                 payable_invoice_rows.append(invoice_row)
+                payment_amount_snapshots[str(invoice_row.id)] = {
+                    'amount': str(payment_amounts['amount_after_discount']),
+                    'payable_before_discount': str(payment_amounts['payable_before_discount']),
+                    'cash_discount_percentage': str(payment_amounts['cash_discount_percentage']),
+                    'discount_amount': str(payment_amounts['discount_amount']),
+                    'amount_after_discount': str(payment_amounts['amount_after_discount']),
+                    'cash_discount_match_found': payment_amounts['cash_discount_match_found'],
+                }
             except TrueBooksPaymentError as exc:
                 logger.warning('Invoice %s excluded from payment file: %s', invoice_row.pk, exc)
                 failed_invoices.append({
@@ -1652,6 +1871,7 @@ def central_payment(request):
             payment_type=payment_type,
             invoice_rows=payable_invoice_rows,
             created_by=request.user,
+            line_item_overrides=payment_amount_snapshots,
         )
 
         download_url = request.build_absolute_uri(reverse('download_payment_file', args=[payment_file.id]))

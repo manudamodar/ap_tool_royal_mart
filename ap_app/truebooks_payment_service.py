@@ -156,11 +156,11 @@ def _voucher_date(invoice):
     return date.today().strftime('%d-%m-%Y')
 
 
-def create_central_payment(invoice):
+def create_central_payment(invoice, amount=None):
     bill_id = (invoice.voucher_no or '').strip()
     if not bill_id:
         raise TrueBooksPaymentError('Invoice has no TrueBooks voucher number.')
-    amount = _select_amount(invoice)
+    amount = _select_amount(invoice) if amount is None else amount
     party_code = str(invoice.party_code or '')
     payload = {
         'tranYear': invoice.tran_year or '',

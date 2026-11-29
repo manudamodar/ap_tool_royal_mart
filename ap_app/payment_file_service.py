@@ -12,10 +12,12 @@ from django.core.files.base import ContentFile
 logger = logging.getLogger(__name__)
 
 from .models import BatchStatus, MasterDataFile, PaymentFile, PaymentFileInvoice, PaymentFileReviewEvent, DueReportInvoiceWise, Vendor
+from .master_data_utils import get_active_cash_discount_master, get_cash_discount_details
 
 GST_FIELDS = {
     'supplier gst number', 'suppliergstnumber', 'gst number', 'gstnumber', 'gstin', 'gst'
 }
+_DISCOUNT_MASTER_NOT_PROVIDED = object()
 
 SUPPLIER_FIELDS = {
     'supplier name', 'suppliername', 'party name', 'partyname', 'vendor name', 'vendorname', 'beneficiary name', 'beneficiaryname'
@@ -337,6 +339,7 @@ def _coerce_decimal(value):
 def _select_amount(row):
     candidates = [
         getattr(row, 'balance_amount', None),
+        getattr(row, 'payable', None),
         getattr(row, 'bill_amount', None),
         getattr(row, 'net_balance', None),
         getattr(row, 'amount_adjusted', None),
@@ -347,6 +350,33 @@ def _select_amount(row):
     return Decimal('0.00')
 
 
+def calculate_payment_amount_details(row, master_record=_DISCOUNT_MASTER_NOT_PROVIDED):
+    """Calculate payment-only discount without affecting reconciliation."""
+    if master_record is _DISCOUNT_MASTER_NOT_PROVIDED:
+        master_record = get_active_cash_discount_master()
+    payable = _select_amount(row).quantize(Decimal('0.01'))
+    discount = get_cash_discount_details(
+        parsed_data={
+            'vendor_gst_number': getattr(row, 'gst_number', None),
+            'total_amount': payable,
+        }, master_record=master_record,
+        matched_bill_data={
+            'partyGSTNo': getattr(row, 'gst_number', None),
+            'payable': payable,
+        },
+    )
+    percentage = _coerce_decimal(discount.get('cash_discount_percentage')).quantize(Decimal('0.01'))
+    discount_amount = _coerce_decimal(discount.get('discount_amount')).quantize(Decimal('0.01'))
+    amount_after_discount = _coerce_decimal(discount.get('amount_after_discount')).quantize(Decimal('0.01'))
+    return {
+        'payable_before_discount': payable,
+        'cash_discount_percentage': percentage,
+        'discount_amount': discount_amount,
+        'amount_after_discount': amount_after_discount,
+        'cash_discount_match_found': bool(discount.get('match_found')),
+    }
+
+
 def build_payment_file_rows(payment_type, invoice_rows, overrides=None):
     rows = []
     overrides = overrides or {}
@@ -354,7 +384,14 @@ def build_payment_file_rows(payment_type, invoice_rows, overrides=None):
     for row in invoice_rows:
         bank_details = lookup_vendor_bank_details(row)
         row_override = overrides.get(str(row.id), {})
-        amount = _select_amount(row)
+        # New payment files persist the calculation as a snapshot. Legacy
+        # files without a snapshot retain their original full payment amount.
+        original_amount = _select_amount(row).quantize(Decimal('0.01'))
+        payable_before_discount = _coerce_decimal(row_override.get('payable_before_discount', original_amount))
+        discount_percentage = _coerce_decimal(row_override.get('cash_discount_percentage', 0))
+        discount_amount = _coerce_decimal(row_override.get('discount_amount', 0))
+        amount_after_discount = _coerce_decimal(row_override.get('amount_after_discount', original_amount))
+        amount = amount_after_discount
 
         if 'amount' in row_override and row_override['amount'] not in (None, ''):
             amount = _coerce_decimal(row_override['amount'])
@@ -378,6 +415,11 @@ def build_payment_file_rows(payment_type, invoice_rows, overrides=None):
             # BNF_NAME for ICICI: supplier name + GST (e.g. "M B R MARKETING  29ALAPB8140P1ZV")
             'bnf_name': f"{name}  {gst}".strip() if gst else name,
             'amount': amount.quantize(Decimal('0.01')) if isinstance(amount, Decimal) else _coerce_decimal(amount),
+            'payable_before_discount': payable_before_discount.quantize(Decimal('0.01')),
+            'cash_discount_percentage': discount_percentage.quantize(Decimal('0.01')),
+            'discount_amount': discount_amount.quantize(Decimal('0.01')),
+            'amount_after_discount': amount_after_discount.quantize(Decimal('0.01')),
+            'cash_discount_match_found': row_override.get('cash_discount_match_found', False),
             'remarks': row_override.get('remarks', f"Invoice {row.invoice_no} / {gst or 'GST N/A'}"),
             'payment_reference_number': row.payment_reference_number or '',
         })

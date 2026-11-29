@@ -20,6 +20,7 @@ urlpatterns = [
 
     #do not write below this line
     path('rest/payable/getbills', views.get_bills, name='get_bills'),
+    path('rest/payable/accept-decimal-errors', views.accept_decimal_reconciliation_errors, name='accept_decimal_reconciliation_errors'),
     path('rest/payable/gofrugal/sync', go_frugal_views.sync_bills, name='sync_gofrugal_bills'),
     path('rest/central-payment', views.central_payment, name='central_payment'),
     path('rest/central-payment/<str:payment_file_id>/', views.payment_file_detail, name='payment_file_detail'),

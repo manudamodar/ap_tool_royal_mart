@@ -197,7 +197,7 @@ class DocumentResultAdmin(admin.ModelAdmin):
     list_filter = ('reconciliation_status', 'processed_at')
     search_fields = ('original_filename', 'batch__batch_id', 'extracted_text')
     readonly_fields = (
-        'batch', 'original_filename', 'processed_at', 'extracted_text',
+        'batch', 'original_filename', 'processed_at', 'extracted_text', 'llm_extraction_audit',
         'invoice_number_matches', 'payable_amount_matches', 'goods_value_matches',
         'tax_amount_matches', 'tax_type_matches', 'vendor_gst_matches',
         'vendor_master_verified', 'store_gst_matches', 'store_master_verified',

@@ -493,6 +493,7 @@ class DocumentResult(models.Model):
     original_filename = models.CharField(max_length=500)
     processed_at = models.DateTimeField(auto_now_add=True)
     extracted_text = models.TextField(null=True, blank=True)
+    llm_extraction_audit = models.JSONField(null=True, blank=True)
     parsed_data = models.JSONField(null=True, blank=True)
     
     reconciliation_status = models.CharField(

@@ -5,6 +5,17 @@ from decimal import Decimal, InvalidOperation
 from .models import MasterDataFile
 
 logger = logging.getLogger(__name__)
+_MASTER_NOT_PROVIDED = object()
+
+
+def get_active_cash_discount_master():
+    try:
+        return MasterDataFile.objects.filter(
+            document_name='Vendor_Cash_Discount_Bank_Details',
+            is_active=True,
+        ).order_by('-uploaded_at').first()
+    except Exception:
+        return None
 
 
 def _normalize_text(value):
@@ -38,7 +49,7 @@ def _parse_percentage(value):
     return numeric_value
 
 
-def get_cash_discount_details(parsed_data=None, matched_bill_data=None):
+def get_cash_discount_details(parsed_data=None, matched_bill_data=None, master_record=_MASTER_NOT_PROVIDED):
     """
     Lookup cash discount details from the active master data file named
     Vendor_Cash_Discount_Bank_Details and compute the amount after discount.
@@ -53,6 +64,7 @@ def get_cash_discount_details(parsed_data=None, matched_bill_data=None):
         parsed_data.get('vendor_gst_number'),
         parsed_data.get('supplier_gst_number'),
         parsed_data.get('gst_number'),
+        matched_bill_data.get('partyGSTNo') if isinstance(matched_bill_data, dict) else None,
         matched_bill_data.get('partyGst') if isinstance(matched_bill_data, dict) else None,
     ]:
         if candidate:
@@ -63,14 +75,8 @@ def get_cash_discount_details(parsed_data=None, matched_bill_data=None):
     if total_amount is None and matched_bill_data.get('payable') is not None:
         total_amount = matched_bill_data.get('payable')
 
-    master_record = None
-    try:
-        master_record = MasterDataFile.objects.filter(
-            document_name='Vendor_Cash_Discount_Bank_Details',
-            is_active=True,
-        ).order_by('-uploaded_at').first()
-    except Exception:
-        master_record = None
+    if master_record is _MASTER_NOT_PROVIDED:
+        master_record = get_active_cash_discount_master()
 
     discount_percentage = None
     match_found = False
@@ -106,17 +112,25 @@ def get_cash_discount_details(parsed_data=None, matched_bill_data=None):
                     normalized_candidate,
                 )
 
+    effective_discount_percentage = discount_percentage if discount_percentage is not None else 0
+    payable_before_discount = None
+    discount_amount = None
     amount_after_discount = None
-    if discount_percentage is not None and total_amount is not None:
+    if total_amount is not None:
         try:
             total_decimal = Decimal(str(total_amount))
-            discount_decimal = Decimal(str(discount_percentage)) / Decimal('100')
-            amount_after_discount = total_decimal - (total_decimal * discount_decimal)
+            payable_before_discount = total_decimal.quantize(Decimal('0.01'))
+            discount_decimal = Decimal(str(effective_discount_percentage)) / Decimal('100')
+            discount_amount = (total_decimal * discount_decimal).quantize(Decimal('0.01'))
+            amount_after_discount = (total_decimal - discount_amount).quantize(Decimal('0.01'))
         except (InvalidOperation, ValueError):
+            discount_amount = None
             amount_after_discount = None
 
     return {
-        'cash_discount_percentage': discount_percentage,
+        'cash_discount_percentage': effective_discount_percentage,
+        'discount_amount': float(discount_amount) if discount_amount is not None else None,
+        'payable_before_discount': float(payable_before_discount) if payable_before_discount is not None else None,
         'amount_after_discount': float(amount_after_discount) if amount_after_discount is not None else None,
         'supplier_gst_number': supplier_gst_number,
         'master_record_name': master_record.document_name if master_record else None,
