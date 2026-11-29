@@ -65,6 +65,34 @@ const normalizeInvoiceRecoStatus = (value) => {
   return ['VERIFIED', 'MANUALLY_VERIFIED', 'MANUAL_REVIEW', 'NO_MATCH', 'UNVERIFIED', 'PENDING'].includes(normalized) ? normalized : 'UNVERIFIED';
 };
 
+const getVisibleErrorReasons = (details = {}) => {
+  const failed = details.failed_checks || Object.entries(details.checks || {}).filter(([, passed]) => passed === false).map(([name]) => name);
+  const ocr = details.values?.ocr || {};
+  const due = details.values?.due_report || {};
+  const amountFields = {
+    payable_amount: ['Payable amount', 'payable_amount', 'payable_amount'],
+    goods_value: ['Goods value', 'goods_value', 'goods_value'],
+    tax_amount: ['Tax amount', 'tax_amount', 'tax_amount'],
+  };
+  const labels = {
+    invoice_number: 'Invoice number differs', vendor_gst: 'Vendor GST differs',
+    vendor_master: 'Vendor GST is not in Vendor Master', store_gst: 'Store GST differs',
+    store_master: 'Store GST is not in Store Master', tax_type: 'Tax type differs',
+  };
+  return failed.map((name) => {
+    if (!amountFields[name]) return labels[name] || `${name.replaceAll('_', ' ')} differs`;
+    const [label, ocrKey, dueKey] = amountFields[name];
+    const scannedRaw = ocr[ocrKey];
+    const reportRaw = due[dueKey];
+    if (scannedRaw === null || scannedRaw === undefined || scannedRaw === '' || reportRaw === null || reportRaw === undefined || reportRaw === '') return `${label} is missing in the scanned invoice or due report`;
+    const scanned = Number(String(scannedRaw).replace(/[,₹]/g, ''));
+    const report = Number(String(reportRaw).replace(/[,₹]/g, ''));
+    if (!Number.isFinite(scanned) || !Number.isFinite(report)) return `${label} is missing in the scanned invoice or due report`;
+    const difference = scanned - report;
+    return `${label} differs by ₹${Math.abs(difference).toFixed(2)} (scanned ₹${scanned.toFixed(2)}, report ₹${report.toFixed(2)}; scanned is ${difference > 0 ? 'higher' : 'lower'})`;
+  });
+};
+
 const getFormattedDownloadUrl = (url, format) => {
   if (!url) return '';
   const separator = url.includes('?') ? '&' : '?';
@@ -88,6 +116,11 @@ const Dashboard = ({ user }) => {
   const [dueReportSearch, setDueReportSearch] = useState('');
   const [dueReportStoreFilter, setDueReportStoreFilter] = useState('');
   const [dueReportStatusFilter, setDueReportStatusFilter] = useState('');
+  const [dueReportErrorFilter, setDueReportErrorFilter] = useState('');
+  const [dueReportScannedByFilter, setDueReportScannedByFilter] = useState('');
+  const [appliedDueReportErrorFilter, setAppliedDueReportErrorFilter] = useState('');
+  const [appliedDueReportScannedByFilter, setAppliedDueReportScannedByFilter] = useState('');
+  const [isAcceptingDecimalErrors, setIsAcceptingDecimalErrors] = useState(false);
   const [selectedDueReportRow, setSelectedDueReportRow] = useState(null);
 
   // State for tracking processing status
@@ -178,18 +211,14 @@ const Dashboard = ({ user }) => {
       setNotification({ message, type });
   };
 
-  const getCashDiscountDisplay = (cashDiscountData) => {
+  const getCashDiscountDisplay = (cashDiscountData, fallbackAmount = null) => {
     if (!cashDiscountData) {
-      return { percentage: 'Not Available', amountAfterDiscount: 'Not Available' };
-    }
-
-    if (cashDiscountData.match_found === false) {
-      return { percentage: '0', amountAfterDiscount: 'Not Available' };
+      return { percentage: '0', amountAfterDiscount: fallbackAmount ?? 'Not Available' };
     }
 
     return {
       percentage: cashDiscountData.cash_discount_percentage != null ? cashDiscountData.cash_discount_percentage : '0',
-      amountAfterDiscount: cashDiscountData.amount_after_discount != null ? cashDiscountData.amount_after_discount : 'Not Available',
+      amountAfterDiscount: cashDiscountData.amount_after_discount != null ? cashDiscountData.amount_after_discount : (fallbackAmount ?? 'Not Available'),
     };
   };
 
@@ -219,6 +248,8 @@ const Dashboard = ({ user }) => {
     q = dueReportSearch,
     store = dueReportStoreFilter,
     status = dueReportStatusFilter,
+    errorFilter = dueReportErrorFilter,
+    scannedBy = dueReportScannedByFilter,
   } = {}) => {
     setIsDueReportFetching(true);
     try {
@@ -226,6 +257,8 @@ const Dashboard = ({ user }) => {
       if (q.trim()) params.set('q', q.trim());
       if (store) params.set('store', store);
       if (status) params.set('status', status);
+      if (errorFilter) params.set('error_filter', errorFilter);
+      if (scannedBy) params.set('scanned_by', scannedBy);
       const response = await fetch(`/api/rest/payable/getbills?${params.toString()}`);
       const data = await response.json();
       if (response.ok) {
@@ -235,6 +268,8 @@ const Dashboard = ({ user }) => {
         setDueReportRows(rows);
         setDueReportPagination(data.pagination || { current_page: 1, total_pages: 1, total_items: rowCount });
         setDueReportStores(data.filters?.stores || []);
+        setAppliedDueReportErrorFilter(data.filters?.error_filter || '');
+        setAppliedDueReportScannedByFilter(data.filters?.scanned_by || 'ALL');
         if (openTable) setIsDueReportModalOpen(true);
         if (notify) showNotification(`Due report loaded: ${rowCount} invoices found.`, 'success');
       } else if (notify) {
@@ -245,6 +280,26 @@ const Dashboard = ({ user }) => {
       if (notify) showNotification('Unable to fetch due report.', 'error');
     } finally {
       setIsDueReportFetching(false);
+    }
+  };
+
+  const acceptAllDecimalErrors = async () => {
+    if (!window.confirm('Accept all decimal-only differences up to ₹1.00 and replace the scanned amounts with due-report values?')) return;
+    setIsAcceptingDecimalErrors(true);
+    try {
+      const response = await fetch('/api/rest/payable/accept-decimal-errors', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accept_all: true, scanned_by: appliedDueReportScannedByFilter }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Bulk acceptance failed');
+      const skipped = Array.isArray(data.skipped) ? data.skipped.length : 0;
+      showNotification(`Accepted ${data.accepted_count || 0} decimal-only invoice(s)${skipped ? `; ${skipped} skipped` : ''}.`, skipped ? 'warning' : 'success');
+      fetchDueReport({ notify: false, page: 1, errorFilter: 'DECIMAL_ONLY', scannedBy: appliedDueReportScannedByFilter });
+    } catch (error) {
+      showNotification(error.message || 'Bulk acceptance failed.', 'error');
+    } finally {
+      setIsAcceptingDecimalErrors(false);
     }
   };
 
@@ -259,7 +314,9 @@ const Dashboard = ({ user }) => {
       setDueReportSearch('');
       setDueReportStoreFilter('');
       setDueReportStatusFilter('');
-      fetchDueReport({ q: '', store: '', status: '' });
+      setDueReportErrorFilter('');
+      setDueReportScannedByFilter('');
+      fetchDueReport({ q: '', store: '', status: '', errorFilter: '', scannedBy: '' });
     } else if (actionName === "View Due Report") {
       fetchDueReport({ notify: false, page: 1, openTable: true });
     } else if (actionName === "Upload Scanned Copy") {
@@ -955,7 +1012,7 @@ const Dashboard = ({ user }) => {
     if (rows.length === 0) {
       return (
         <tr key={`${sectionKeyPrefix}-empty`}>
-          <td colSpan={7} style={{ padding: '14px 12px', color: 'var(--text-secondary)', fontStyle: 'italic' }}>
+          <td colSpan={10} style={{ padding: '14px 12px', color: 'var(--text-secondary)', fontStyle: 'italic' }}>
             {emptyMessage}
           </td>
         </tr>
@@ -976,7 +1033,10 @@ const Dashboard = ({ user }) => {
         <td style={{ padding: '12px' }}>{row.invoice_no || '—'}</td>
         <td style={{ padding: '12px' }}>{row.gst_number || '—'}</td>
         <td style={{ padding: '12px' }}>{row.supplier_name || '—'}</td>
-        <td style={{ padding: '12px', textAlign: 'right' }}>{row.balance_amount || row.bill_amount || row.net_balance || '—'}</td>
+        <td style={{ padding: '12px', textAlign: 'right' }}>{row.payable_before_discount ?? '—'}</td>
+        <td style={{ padding: '12px', textAlign: 'right' }}>{row.cash_discount_percentage ?? 0}%</td>
+        <td style={{ padding: '12px', textAlign: 'right' }}>{row.cash_discount_amount ?? '0.00'}</td>
+        <td style={{ padding: '12px', textAlign: 'right', fontWeight: 700, color: 'var(--success)' }}>{row.payable_after_discount ?? row.payable_before_discount ?? '—'}</td>
         <td style={{ padding: '12px' }}>
           {getInvoiceRowStatusText(row)}
         </td>
@@ -986,7 +1046,7 @@ const Dashboard = ({ user }) => {
 
   const renderInvoiceSectionHeader = (sectionKey, label, count, accentColor = 'var(--primary-accent)') => (
     <tr>
-      <td colSpan={7} style={{ padding: 0, backgroundColor: 'var(--background-secondary)', color: 'var(--text-primary)', fontWeight: '700', position: 'sticky', top: '49px', zIndex: 2, borderTop: '1px solid var(--card-border)', borderBottom: '1px solid var(--card-border)' }}>
+      <td colSpan={10} style={{ padding: 0, backgroundColor: 'var(--background-secondary)', color: 'var(--text-primary)', fontWeight: '700', position: 'sticky', top: '49px', zIndex: 2, borderTop: '1px solid var(--card-border)', borderBottom: '1px solid var(--card-border)' }}>
         <button
           type="button"
           onClick={() => setCollapsedInvoiceSections((current) => ({ ...current, [sectionKey]: !current[sectionKey] }))}
@@ -1508,6 +1568,7 @@ const Dashboard = ({ user }) => {
                 <div style={{ maxHeight: '500px', overflowY: 'auto', paddingRight: '10px' }}>
                   {batchData.map((doc) => {
                      const docColors = getStatusColor(doc.reconciliation_status);
+                     const visibleErrorReasons = getVisibleErrorReasons(doc.reconciliation_details || {});
                      return (
                     <div
                       key={doc.id}
@@ -1541,12 +1602,17 @@ const Dashboard = ({ user }) => {
                       {doc.reconciliation_status !== 'VERIFIED' && doc.reconciliation_status !== 'MANUALLY_VERIFIED' && doc.reconciliation_details && doc.reconciliation_details.message && (
                           <div style={{ fontSize: '0.85rem', color: 'var(--danger)', marginTop: '12px', padding: '8px 12px', backgroundColor: 'var(--danger-bg)', borderRadius: '4px', borderLeft: '2px solid var(--danger)' }}>
                               <strong style={{ display: 'block', marginBottom: '4px' }}>⚠️ {doc.reconciliation_details.message}</strong>
+                              {visibleErrorReasons.length > 0 && (
+                                <div style={{ marginBottom: '6px', display: 'grid', gap: '3px' }}>
+                                  {visibleErrorReasons.map((reason) => <span key={reason}>• {reason}</span>)}
+                                </div>
+                              )}
                               <div style={{ display: 'flex', gap: '16px', color: 'var(--text-primary)' }}>
                                   {doc.reconciliation_details.ocr_invoice_number && <span>OCR Invoice: <b>{doc.reconciliation_details.ocr_invoice_number}</b></span>}
                                   {doc.reconciliation_details.ocr_amount && <span>OCR Amount: <b style={{color: 'var(--danger)'}}>{doc.reconciliation_details.ocr_amount}</b></span>}
                                   {doc.reconciliation_details.api_amount && <span>Due Report Amount: <b style={{color: 'var(--success)'}}>{doc.reconciliation_details.api_amount}</b></span>}
                                   {doc.reconciliation_details.cash_discount && (() => {
-                                      const discountDisplay = getCashDiscountDisplay(doc.reconciliation_details.cash_discount);
+                                      const discountDisplay = getCashDiscountDisplay(doc.reconciliation_details.cash_discount, doc.reconciliation_details?.values?.due_report?.payable_amount);
                                       return (
                                           <>
                                               {doc.reconciliation_details.cash_discount.match_found === false && (
@@ -1603,31 +1669,51 @@ const Dashboard = ({ user }) => {
                 <option value="SCANNED">All Scanned</option>
                 <option value="NOT_SCANNED">Not Scanned</option>
               </select>
+              <select value={dueReportErrorFilter} onChange={(event) => setDueReportErrorFilter(event.target.value)} style={{ width: '170px', height: '30px', boxSizing: 'border-box', padding: '3px 6px', border: '1px solid var(--card-border)', borderRadius: '4px', background: 'var(--background-secondary)', color: 'var(--text-primary)', fontSize: '12px' }}>
+                <option value="">All error types</option>
+                <option value="DECIMAL_ONLY">Decimal-only errors</option>
+              </select>
+              <select value={dueReportScannedByFilter} onChange={(event) => setDueReportScannedByFilter(event.target.value)} style={{ width: '165px', height: '30px', boxSizing: 'border-box', padding: '3px 6px', border: '1px solid var(--card-border)', borderRadius: '4px', background: 'var(--background-secondary)', color: 'var(--text-primary)', fontSize: '12px' }}>
+                <option value="">All invoices</option>
+                <option value="ME">Scanned by me</option>
+                <option value="ALL">All scanned invoices</option>
+              </select>
               <button style={{ height: '30px', padding: '3px 10px', fontSize: '12px' }} onClick={() => fetchDueReport({ notify: false, page: 1 })}>Apply</button>
+              {appliedDueReportErrorFilter === 'DECIMAL_ONLY' && (
+                <button disabled={isAcceptingDecimalErrors || dueReportPagination.total_items === 0} onClick={acceptAllDecimalErrors} style={{ height: '30px', padding: '3px 10px', fontSize: '12px', background: 'var(--success)', color: '#fff', border: 0, borderRadius: '4px', opacity: isAcceptingDecimalErrors ? 0.6 : 1 }}>
+                  {isAcceptingDecimalErrors ? 'Accepting…' : `Accept all (${dueReportPagination.total_items})`}
+                </button>
+              )}
               <button onClick={() => {
                 setDueReportSearch('');
                 setDueReportStoreFilter('');
                 setDueReportStatusFilter('');
-                fetchDueReport({ notify: false, page: 1, q: '', store: '', status: '' });
+                setDueReportErrorFilter('');
+                setDueReportScannedByFilter('');
+                fetchDueReport({ notify: false, page: 1, q: '', store: '', status: '', errorFilter: '', scannedBy: '' });
               }} style={{ height: '30px', padding: '3px 10px', fontSize: '12px' }}>Clear</button>
             </div>
             <div style={{ overflow: 'auto', flex: '1 1 0', minHeight: 0, width: '100%', border: '1px solid var(--card-border)', borderRadius: '4px', backgroundColor: 'var(--card-background)' }}>
               <table style={{ width: '100%', borderCollapse: 'collapse', tableLayout: 'auto', minWidth: '1900px', fontSize: '12px', lineHeight: '16px' }}>
                 <thead style={{ position: 'sticky', top: 0, zIndex: 2, backgroundColor: 'var(--background-secondary)' }}>
                   <tr>
-                    {['Status', 'Invoice No', 'Invoice Date', 'Supplier', 'Vendor GST', 'Branch', 'Party Code', 'Voucher Amount', 'Report Goods Value', 'Report Tax Amount', 'Report Tax Code', 'Report Tax Type', 'TDS Amount', 'Due Days', 'Due Date', 'Payment Status', 'Payable'].map((label) => (
+                    {['Status', 'Error reason', 'Scanned By', 'Invoice No', 'Invoice Date', 'Supplier', 'Vendor GST', 'Branch', 'Party Code', 'Voucher Amount', 'Report Goods Value', 'Report Tax Amount', 'Report Tax Code', 'Report Tax Type', 'TDS Amount', 'Due Days', 'Due Date', 'Payment Status', 'Payable', 'Cash Discount %', 'Discount Amount', 'Payable After Discount'].map((label) => (
                       <th key={label} style={{ height: '26px', boxSizing: 'border-box', padding: '4px 7px', borderRight: '1px solid var(--card-border)', borderBottom: '1px solid var(--card-border)', textAlign: 'left', whiteSpace: 'nowrap', fontWeight: 600 }}>{label}</th>
                     ))}
                   </tr>
                 </thead>
                 <tbody>
                   {isDueReportFetching ? (
-                    <tr><td colSpan={17} style={{ padding: '30px', textAlign: 'center' }}>Loading due report…</td></tr>
+                    <tr><td colSpan={22} style={{ padding: '30px', textAlign: 'center' }}>Loading due report…</td></tr>
                   ) : dueReportRows.length === 0 ? (
-                    <tr><td colSpan={17} style={{ padding: '30px', textAlign: 'center', color: 'var(--text-secondary)' }}>No invoices match the selected search and filters.</td></tr>
+                    <tr><td colSpan={22} style={{ padding: '30px', textAlign: 'center', color: 'var(--text-secondary)' }}>No invoices match the selected search and filters.</td></tr>
                   ) : dueReportRows.map((row) => (
                     <tr key={row.id} onClick={() => setSelectedDueReportRow(row)} title="View all invoice details" style={{ height: '24px', cursor: 'pointer' }}>
                       <td style={{ boxSizing: 'border-box', padding: '3px 7px', borderRight: '1px solid var(--card-border)', borderBottom: '1px solid var(--card-border)', whiteSpace: 'nowrap', fontWeight: 600, color: row.invoice_scanned ? getStatusColor(row.invoice_reconciliation_status).text : 'var(--text-secondary)' }}>{row.invoice_scanned ? formatStatus(row.invoice_reconciliation_status) : 'Not Scanned'}</td>
+                      <td style={{ boxSizing: 'border-box', padding: '3px 7px', borderRight: '1px solid var(--card-border)', borderBottom: '1px solid var(--card-border)', minWidth: '360px', maxWidth: '520px', whiteSpace: 'normal', color: row.error_reasons?.length ? '#d97706' : 'var(--text-secondary)', fontWeight: row.error_reasons?.length ? 600 : 400 }}>
+                        {row.error_reasons?.length ? row.error_reasons.join(' • ') : '—'}
+                      </td>
+                      <td style={{ boxSizing: 'border-box', padding: '3px 7px', borderRight: '1px solid var(--card-border)', borderBottom: '1px solid var(--card-border)', whiteSpace: 'nowrap' }}>{row.scanned_by?.name || '—'}</td>
                       {[
                         [row.invoice_no, 'invoice_number_matches'],
                         [row.invoice_date, null],
@@ -1645,6 +1731,9 @@ const Dashboard = ({ user }) => {
                         [row.due_date, null],
                         [row.payment_status, null],
                         [row.payable, 'payable_amount_matches'],
+                        [row.invoice_scanned ? `${row.cash_discount_percentage ?? 0}%` : '—', null],
+                        [row.invoice_scanned ? (row.cash_discount_amount ?? '0.00') : '—', null],
+                        [row.invoice_scanned ? (row.payable_after_discount ?? row.payable_before_discount ?? row.payable) : '—', null],
                       ].map(([value, matchField], index) => {
                         const isMismatch = row.invoice_scanned && matchField && row[matchField] !== null && row[matchField] !== undefined && !normalizeBooleanFlag(row[matchField]);
                         return (
@@ -1677,6 +1766,17 @@ const Dashboard = ({ user }) => {
             </div>
             <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginBottom: '18px' }}>
               <span style={{ padding: '6px 10px', borderRadius: '999px', background: 'var(--background-secondary)', color: getStatusColor(selectedDueReportRow.invoice_reconciliation_status).text, fontWeight: 700 }}>{selectedDueReportRow.invoice_scanned ? formatStatus(selectedDueReportRow.invoice_reconciliation_status) : 'Not Scanned'}</span>
+              {selectedDueReportRow.scanned_by && <span style={{ padding: '6px 10px', borderRadius: '999px', background: 'var(--background-secondary)', color: 'var(--text-primary)' }}>Scanned by: <strong>{selectedDueReportRow.scanned_by.name}</strong></span>}
+              {selectedDueReportRow.document_id && (
+                <button onClick={() => {
+                  const documentId = selectedDueReportRow.document_id;
+                  setSelectedDueReportRow(null);
+                  setIsDueReportModalOpen(false);
+                  handleDocumentClick(documentId);
+                }} style={{ padding: '6px 12px', borderRadius: '6px', border: 0, background: 'var(--primary-accent)', color: '#fff', cursor: 'pointer', fontWeight: 700 }}>
+                  Open manual review
+                </button>
+              )}
             </div>
 
             <h3 style={{ color: 'var(--text-primary)', borderBottom: '1px solid var(--card-border)', paddingBottom: '8px' }}>Common fields and comparison</h3>
@@ -1829,20 +1929,23 @@ const Dashboard = ({ user }) => {
                               <th style={{ padding: '12px 12px', textAlign: 'left' }}>Invoice</th>
                               <th style={{ padding: '12px 12px', textAlign: 'left' }}>GST</th>
                               <th style={{ padding: '12px 12px', textAlign: 'left' }}>Supplier</th>
-                              <th style={{ padding: '12px 12px', textAlign: 'right' }}>Amount</th>
+                              <th style={{ padding: '12px 12px', textAlign: 'right' }}>Payable</th>
+                              <th style={{ padding: '12px 12px', textAlign: 'right' }}>Discount %</th>
+                              <th style={{ padding: '12px 12px', textAlign: 'right' }}>Discount</th>
+                              <th style={{ padding: '12px 12px', textAlign: 'right' }}>After Discount</th>
                               <th style={{ padding: '12px 12px', textAlign: 'left' }}>Status</th>
                             </tr>
                         </thead>
                         <tbody>
                             {isFetchingInvoiceRows ? (
                                 <tr>
-                                  <td colSpan={7} style={{ padding: '30px 12px', textAlign: 'center', color: 'var(--text-secondary)' }}>
+                                  <td colSpan={10} style={{ padding: '30px 12px', textAlign: 'center', color: 'var(--text-secondary)' }}>
                                       Loading invoice rows...
                                   </td>
                                 </tr>
                             ) : invoiceRows.length === 0 ? (
                                 <tr>
-                                  <td colSpan={7} style={{ padding: '30px 12px', textAlign: 'center', color: 'var(--text-secondary)' }}>
+                                  <td colSpan={10} style={{ padding: '30px 12px', textAlign: 'center', color: 'var(--text-secondary)' }}>
                                       No invoice rows available for payment file generation.
                                   </td>
                                 </tr>
@@ -2184,7 +2287,16 @@ const Dashboard = ({ user }) => {
                                         {selectedPaymentFile.bank_file_matches ? 'Bank portal file matches the manager-approved file.' : 'Bank portal file does not match the manager-approved file.'}
                                         <div style={{ fontSize: '0.85rem', fontWeight: '400', marginTop: '4px' }}>
                                           Expected {selectedPaymentFile.bank_file_comparison?.expected_rows || 0}, uploaded {selectedPaymentFile.bank_file_comparison?.uploaded_rows || 0}, missing {selectedPaymentFile.bank_file_comparison?.missing_rows || 0}, unexpected {selectedPaymentFile.bank_file_comparison?.unexpected_rows || 0}.
+                                          {selectedPaymentFile.bank_file_comparison?.partial_rows > 0 && ` Partial matches: ${selectedPaymentFile.bank_file_comparison.partial_rows}.`}
                                         </div>
+                                        {(selectedPaymentFile.bank_file_comparison?.row_results || []).filter((item) => item.status !== 'MATCHED').map((item, index) => (
+                                          <div key={`${item.invoice_id}-${index}`} style={{ marginTop: '8px', fontSize: '0.85rem', fontWeight: 400 }}>
+                                            Invoice {item.invoice_no || item.invoice_id}: {item.status.replaceAll('_', ' ')}{item.bank_row ? ` (bank row ${item.bank_row})` : ''}
+                                            {Object.entries(item.differences || {}).map(([field, values]) => (
+                                              <div key={field}>{field.replaceAll('_', ' ')}: expected {values.expected ?? '—'}, bank {values.bank ?? '—'}</div>
+                                            ))}
+                                          </div>
+                                        ))}
                                       </div>
                                     )}
 
@@ -2227,7 +2339,10 @@ const Dashboard = ({ user }) => {
                                                 <th style={{ padding: '12px', textAlign: 'left', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Invoice</th>
                                                 <th style={{ padding: '12px', textAlign: 'left', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>GST</th>
                                                 <th style={{ padding: '12px', textAlign: 'left', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Supplier</th>
-                                                <th style={{ padding: '12px', textAlign: 'right', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Amount</th>
+                                                <th style={{ padding: '12px', textAlign: 'right', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Payable</th>
+                                                <th style={{ padding: '12px', textAlign: 'right', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Discount %</th>
+                                                <th style={{ padding: '12px', textAlign: 'right', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Discount</th>
+                                                <th style={{ padding: '12px', textAlign: 'right', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>After Discount</th>
                                                 <th style={{ padding: '12px', textAlign: 'left', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Review Status</th>
                                                 <th style={{ padding: '12px', textAlign: 'left', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Reason</th>
                                                 {role === 'AP_TEAM' && <th style={{ padding: '12px', textAlign: 'left', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>AP Rejection Comment</th>}
@@ -2267,7 +2382,10 @@ const Dashboard = ({ user }) => {
                                                     <td style={{ padding: '12px' }}>{row.invoice_no || '—'}</td>
                                                     <td style={{ padding: '12px' }}>{row.gst_number || '—'}</td>
                                                     <td style={{ padding: '12px' }}>{row.supplier_name || '—'}</td>
-                                                    <td style={{ padding: '12px', textAlign: 'right', fontFamily: 'monospace' }}>{getPaymentFileRowAmountDisplay(row)}</td>
+                                                    <td style={{ padding: '12px', textAlign: 'right', fontFamily: 'monospace' }}>{row.payable_before_discount ?? '—'}</td>
+                                                    <td style={{ padding: '12px', textAlign: 'right', fontFamily: 'monospace' }}>{row.cash_discount_percentage ?? 0}%</td>
+                                                    <td style={{ padding: '12px', textAlign: 'right', fontFamily: 'monospace' }}>{row.discount_amount ?? '0.00'}</td>
+                                                    <td style={{ padding: '12px', textAlign: 'right', fontFamily: 'monospace', fontWeight: 700, color: 'var(--success)' }}>{getPaymentFileRowAmountDisplay(row)}</td>
                                                     <td style={{ padding: '12px' }}>
                                                       <span style={{ color: isChecked ? 'var(--danger)' : reviewMeta.color, fontWeight: '700' }}>
                                                         {row.is_ap_rejected ? 'AP Rejected' : row.is_ap_approved ? 'AP Approved' : isChecked ? 'Marked Rejected' : reviewMeta.label}
@@ -2473,7 +2591,7 @@ const Dashboard = ({ user }) => {
                                                   <tr style={{ borderBottom: '1px solid var(--card-border)' }}><td style={{ padding: '12px 16px', color: 'var(--text-secondary)', fontWeight: '600', backgroundColor: 'rgba(0,0,0,0.02)' }}>Goods Value:</td><td style={{ padding: '12px 16px' }}>{selectedDocument.matched_bill_data.goodsValue}</td></tr>
                                                   <tr style={{ borderBottom: '1px solid var(--card-border)' }}><td style={{ padding: '12px 16px', color: 'var(--text-secondary)', fontWeight: '600', backgroundColor: 'rgba(0,0,0,0.02)' }}>Tax Amount:</td><td style={{ padding: '12px 16px' }}>{selectedDocument.matched_bill_data.taxAmount}</td></tr>
                                                   {selectedDocument.reconciliation_details?.cash_discount && (() => {
-                                                      const discountDisplay = getCashDiscountDisplay(selectedDocument.reconciliation_details.cash_discount);
+                                                      const discountDisplay = getCashDiscountDisplay(selectedDocument.reconciliation_details.cash_discount, selectedDocument.matched_bill_data?.payable ?? selectedDocument.parsed_data?.total_amount);
                                                       return (
                                                           <>
                                                               <tr style={{ borderBottom: '1px solid var(--card-border)' }}>
@@ -2513,6 +2631,22 @@ const Dashboard = ({ user }) => {
 
                           {/* Right Column: Full Text & Audit Trail */}
                           <div style={{ flex: 1, minWidth: '350px', display: 'flex', flexDirection: 'column', gap: '2rem' }}>
+
+                              <details style={{ padding: '12px', background: 'var(--background-secondary)', borderRadius: '8px' }}>
+                                  <summary style={{ cursor: 'pointer', fontWeight: 700 }}>Original LLM responses</summary>
+                                  {selectedDocument.llm_extraction_audit?.responses?.length ? (
+                                      <>
+                                          <p>Model: {selectedDocument.llm_extraction_audit.model}</p>
+                                          {selectedDocument.llm_extraction_audit.responses.map((response, index) => (
+                                              <div key={index} style={{ marginTop: '12px' }}>
+                                                  <strong>{response.stage} — attempt {response.attempt}</strong>
+                                                  {response.finish_reason && <span> ({response.finish_reason})</span>}
+                                                  <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: '280px', overflowY: 'auto' }}>{typeof response.content === 'string' ? response.content : JSON.stringify(response.content, null, 2)}</pre>
+                                              </div>
+                                          ))}
+                                      </>
+                                  ) : <p>Not recorded for this scan.</p>}
+                              </details>
 
                               {/* Audit Trail Section */}
                               <div style={{ display: 'flex', flexDirection: 'column', flex: 1 }}>
