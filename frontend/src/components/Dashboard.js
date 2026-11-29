@@ -121,6 +121,7 @@ const Dashboard = ({ user }) => {
   const [appliedDueReportErrorFilter, setAppliedDueReportErrorFilter] = useState('');
   const [appliedDueReportScannedByFilter, setAppliedDueReportScannedByFilter] = useState('');
   const [isAcceptingDecimalErrors, setIsAcceptingDecimalErrors] = useState(false);
+  const [selectedDecimalInvoiceIds, setSelectedDecimalInvoiceIds] = useState([]);
   const [selectedDueReportRow, setSelectedDueReportRow] = useState(null);
 
   // State for tracking processing status
@@ -266,6 +267,7 @@ const Dashboard = ({ user }) => {
         const rowCount = data.pagination?.total_items ?? rows.length;
         setInvoiceDataReady(rowCount > 0);
         setDueReportRows(rows);
+        setSelectedDecimalInvoiceIds([]);
         setDueReportPagination(data.pagination || { current_page: 1, total_pages: 1, total_items: rowCount });
         setDueReportStores(data.filters?.stores || []);
         setAppliedDueReportErrorFilter(data.filters?.error_filter || '');
@@ -284,17 +286,17 @@ const Dashboard = ({ user }) => {
   };
 
   const acceptAllDecimalErrors = async () => {
-    if (!window.confirm('Accept all decimal-only differences up to ₹1.00 and replace the scanned amounts with due-report values?')) return;
+    if (!window.confirm(`Accept eligible decimal differences up to ₹1.00 for ${selectedDecimalInvoiceIds.length} selected invoice(s)? Other errors will still require review.`)) return;
     setIsAcceptingDecimalErrors(true);
     try {
       const response = await fetch('/api/rest/payable/accept-decimal-errors', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ accept_all: true, scanned_by: appliedDueReportScannedByFilter }),
+        body: JSON.stringify({ invoice_ids: selectedDecimalInvoiceIds }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'Bulk acceptance failed');
       const skipped = Array.isArray(data.skipped) ? data.skipped.length : 0;
-      showNotification(`Accepted ${data.accepted_count || 0} decimal-only invoice(s)${skipped ? `; ${skipped} skipped` : ''}.`, skipped ? 'warning' : 'success');
+      showNotification(`Corrected decimal differences for ${data.accepted_count || 0} invoice(s)${skipped ? `; ${skipped} skipped` : ''}.`, skipped ? 'warning' : 'success');
       fetchDueReport({ notify: false, page: 1, errorFilter: 'DECIMAL_ONLY', scannedBy: appliedDueReportScannedByFilter });
     } catch (error) {
       showNotification(error.message || 'Bulk acceptance failed.', 'error');
@@ -1671,7 +1673,7 @@ const Dashboard = ({ user }) => {
               </select>
               <select value={dueReportErrorFilter} onChange={(event) => setDueReportErrorFilter(event.target.value)} style={{ width: '170px', height: '30px', boxSizing: 'border-box', padding: '3px 6px', border: '1px solid var(--card-border)', borderRadius: '4px', background: 'var(--background-secondary)', color: 'var(--text-primary)', fontSize: '12px' }}>
                 <option value="">All error types</option>
-                <option value="DECIMAL_ONLY">Decimal-only errors</option>
+                <option value="DECIMAL_ONLY">Has decimal errors</option>
               </select>
               <select value={dueReportScannedByFilter} onChange={(event) => setDueReportScannedByFilter(event.target.value)} style={{ width: '165px', height: '30px', boxSizing: 'border-box', padding: '3px 6px', border: '1px solid var(--card-border)', borderRadius: '4px', background: 'var(--background-secondary)', color: 'var(--text-primary)', fontSize: '12px' }}>
                 <option value="">All invoices</option>
@@ -1680,8 +1682,8 @@ const Dashboard = ({ user }) => {
               </select>
               <button style={{ height: '30px', padding: '3px 10px', fontSize: '12px' }} onClick={() => fetchDueReport({ notify: false, page: 1 })}>Apply</button>
               {appliedDueReportErrorFilter === 'DECIMAL_ONLY' && (
-                <button disabled={isAcceptingDecimalErrors || dueReportPagination.total_items === 0} onClick={acceptAllDecimalErrors} style={{ height: '30px', padding: '3px 10px', fontSize: '12px', background: 'var(--success)', color: '#fff', border: 0, borderRadius: '4px', opacity: isAcceptingDecimalErrors ? 0.6 : 1 }}>
-                  {isAcceptingDecimalErrors ? 'Accepting…' : `Accept all (${dueReportPagination.total_items})`}
+                <button disabled={isAcceptingDecimalErrors || isDueReportFetching || selectedDecimalInvoiceIds.length === 0} onClick={acceptAllDecimalErrors} style={{ height: '30px', padding: '3px 10px', fontSize: '12px', background: 'var(--success)', color: '#fff', border: 0, borderRadius: '4px', opacity: isAcceptingDecimalErrors ? 0.6 : 1 }}>
+                  {isAcceptingDecimalErrors ? 'Accepting…' : `Accept selected (${selectedDecimalInvoiceIds.length})`}
                 </button>
               )}
               <button onClick={() => {
@@ -1697,6 +1699,7 @@ const Dashboard = ({ user }) => {
               <table style={{ width: '100%', borderCollapse: 'collapse', tableLayout: 'auto', minWidth: '1900px', fontSize: '12px', lineHeight: '16px' }}>
                 <thead style={{ position: 'sticky', top: 0, zIndex: 2, backgroundColor: 'var(--background-secondary)' }}>
                   <tr>
+                    {appliedDueReportErrorFilter === 'DECIMAL_ONLY' && <th style={{ padding: '4px 7px' }}><input type="checkbox" aria-label="Select decimal errors on this page" checked={dueReportRows.length > 0 && dueReportRows.every((row) => selectedDecimalInvoiceIds.includes(row.id))} onChange={(event) => setSelectedDecimalInvoiceIds(event.target.checked ? dueReportRows.map((row) => row.id) : [])} /></th>}
                     {['Status', 'Error reason', 'Scanned By', 'Invoice No', 'Invoice Date', 'Supplier', 'Vendor GST', 'Branch', 'Party Code', 'Voucher Amount', 'Report Goods Value', 'Report Tax Amount', 'Report Tax Code', 'Report Tax Type', 'TDS Amount', 'Due Days', 'Due Date', 'Payment Status', 'Payable', 'Cash Discount %', 'Discount Amount', 'Payable After Discount'].map((label) => (
                       <th key={label} style={{ height: '26px', boxSizing: 'border-box', padding: '4px 7px', borderRight: '1px solid var(--card-border)', borderBottom: '1px solid var(--card-border)', textAlign: 'left', whiteSpace: 'nowrap', fontWeight: 600 }}>{label}</th>
                     ))}
@@ -1709,6 +1712,7 @@ const Dashboard = ({ user }) => {
                     <tr><td colSpan={22} style={{ padding: '30px', textAlign: 'center', color: 'var(--text-secondary)' }}>No invoices match the selected search and filters.</td></tr>
                   ) : dueReportRows.map((row) => (
                     <tr key={row.id} onClick={() => setSelectedDueReportRow(row)} title="View all invoice details" style={{ height: '24px', cursor: 'pointer' }}>
+                      {appliedDueReportErrorFilter === 'DECIMAL_ONLY' && <td style={{ padding: '3px 7px' }} onClick={(event) => event.stopPropagation()}><input type="checkbox" aria-label={`Select invoice ${row.invoice_no}`} checked={selectedDecimalInvoiceIds.includes(row.id)} onChange={(event) => setSelectedDecimalInvoiceIds((ids) => event.target.checked ? [...ids, row.id] : ids.filter((id) => id !== row.id))} /></td>}
                       <td style={{ boxSizing: 'border-box', padding: '3px 7px', borderRight: '1px solid var(--card-border)', borderBottom: '1px solid var(--card-border)', whiteSpace: 'nowrap', fontWeight: 600, color: row.invoice_scanned ? getStatusColor(row.invoice_reconciliation_status).text : 'var(--text-secondary)' }}>{row.invoice_scanned ? formatStatus(row.invoice_reconciliation_status) : 'Not Scanned'}</td>
                       <td style={{ boxSizing: 'border-box', padding: '3px 7px', borderRight: '1px solid var(--card-border)', borderBottom: '1px solid var(--card-border)', minWidth: '360px', maxWidth: '520px', whiteSpace: 'normal', color: row.error_reasons?.length ? '#d97706' : 'var(--text-secondary)', fontWeight: row.error_reasons?.length ? 600 : 400 }}>
                         {row.error_reasons?.length ? row.error_reasons.join(' • ') : '—'}

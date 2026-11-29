@@ -84,12 +84,9 @@ def _reconciliation_error_summary(row):
             reasons.append(f'{label} differs by ₹{abs(difference):.2f} (scanned ₹{ocr_value:.2f}, report ₹{due_value:.2f}; scanned is {direction})')
         else:
             reasons.append(labels.get(check_name, f'{check_name.replace("_", " ").title()} differs'))
-    decimal_only = bool(failed_checks) and all(
-        name in DECIMAL_REVIEW_FIELDS and name in decimal_differences
-        and Decimal('0.01') < decimal_differences[name] <= DECIMAL_REVIEW_MAX_DIFFERENCE
-        for name in failed_checks
-    )
-    return reasons, decimal_only
+    eligible = [name for name in failed_checks if name in decimal_differences
+                and Decimal('0.01') < decimal_differences[name] <= DECIMAL_REVIEW_MAX_DIFFERENCE]
+    return reasons, eligible
 
 
 def _normalized_match_value(value):
@@ -1066,7 +1063,7 @@ def get_bills(request):
     discount_master = get_active_cash_discount_master()
     for row in invoice_rows:
         rejection_link = latest_rejection_by_invoice.get(row.id)
-        error_reasons, decimal_only_error = _reconciliation_error_summary(row)
+        error_reasons, decimal_errors = _reconciliation_error_summary(row)
         linked_document = document_by_row_id.get(row.id)
         payment_amounts = calculate_payment_amount_details(row, master_record=discount_master)
         bills.append({
@@ -1130,7 +1127,8 @@ def get_bills(request):
                     'store_master_verified': row.store_master_verified,
                     'reconciliation_details': row.reconciliation_details,
                     'error_reasons': error_reasons,
-                    'decimal_only_error': decimal_only_error,
+                    'decimal_only_error': bool(decimal_errors),
+                    'decimal_error_fields': decimal_errors,
                     'document_id': linked_document.id if linked_document else None,
                     'scanned_by': ({
                         'id': linked_document.batch.uploaded_by_id,
@@ -1209,7 +1207,7 @@ def accept_decimal_reconciliation_errors(request):
     except (json.JSONDecodeError, TypeError):
         return JsonResponse({'error': 'Invalid JSON'}, status=400)
     if not row_ids:
-        return JsonResponse({'error': 'Select at least one decimal-only invoice'}, status=400)
+        return JsonResponse({'error': 'Select at least one invoice with a decimal error'}, status=400)
 
     accepted, skipped, affected_batch_ids = [], [], set()
     with transaction.atomic():
@@ -1227,9 +1225,9 @@ def accept_decimal_reconciliation_errors(request):
             if not row:
                 skipped.append({'id': row_id, 'reason': 'Invoice not found'})
                 continue
-            _, decimal_only = _reconciliation_error_summary(row)
-            if not decimal_only:
-                skipped.append({'id': row_id, 'reason': 'Non-decimal errors exist or a difference exceeds ₹1.00'})
+            _, decimal_checks = _reconciliation_error_summary(row)
+            if not decimal_checks:
+                skipped.append({'id': row_id, 'reason': 'No eligible decimal differences remain'})
                 continue
 
             document = next((doc for doc in candidate_documents if (
@@ -1241,7 +1239,6 @@ def accept_decimal_reconciliation_errors(request):
                 skipped.append({'id': row_id, 'reason': 'Linked scanned document not found'})
                 continue
 
-            failed_checks = (row.reconciliation_details or {}).get('failed_checks') or []
             parsed = dict(document.parsed_data or {})
             changes = {}
             field_map = {
@@ -1249,16 +1246,17 @@ def accept_decimal_reconciliation_errors(request):
                 'goods_value': ('goods_value', row.goods_value),
                 'tax_amount': ('tax_amount', row.tax_amount),
             }
-            for check_name in failed_checks:
+            for check_name in decimal_checks:
                 field_name, report_value = field_map[check_name]
                 changes[field_name] = {'old': parsed.get(field_name), 'new': report_value}
                 parsed[field_name] = report_value
             document.parsed_data = parsed
             document.audit_trail = list(document.audit_trail or []) + [{
                 'timestamp': timezone.now().isoformat(), 'action': 'Bulk Decimal Correction',
+                'user_id': request.user.id,
                 'user_name': request.user.get_full_name() or request.user.username,
                 'user_email': request.user.email,
-                'details': 'Accepted due-report values for decimal-only reconciliation differences.',
+                'details': 'Accepted due-report values for eligible decimal differences; other checks remain subject to review.',
                 'changes': changes,
             }]
             document.save(update_fields=['parsed_data', 'audit_trail'])
@@ -1267,14 +1265,12 @@ def accept_decimal_reconciliation_errors(request):
             if document.reconciliation_status == ReconciliationStatus.VERIFIED:
                 document.reconciliation_status = ReconciliationStatus.MANUALLY_VERIFIED
                 details = document.reconciliation_details or {}
-                details['message'] = 'Decimal-only differences bulk accepted against due-report values.'
+                details['message'] = 'Decimal differences bulk accepted against due-report values.'
                 document.reconciliation_details = details
                 document.save(update_fields=['reconciliation_status', 'reconciliation_details'])
                 sync_due_report_invoice_reconciliation(document, matched_bill=matched_bill)
-                accepted.append(row_id)
-                affected_batch_ids.add(document.batch_id)
-            else:
-                skipped.append({'id': row_id, 'reason': 'Reconciliation still has unresolved errors'})
+            accepted.append(row_id)
+            affected_batch_ids.add(document.batch_id)
 
         for batch in OCRBatch.objects.select_for_update().filter(batch_id__in=affected_batch_ids):
             has_unverified = batch.documents.exclude(
