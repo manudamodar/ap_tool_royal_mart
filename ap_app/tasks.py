@@ -5,6 +5,7 @@ import json
 import re
 import requests
 import uuid
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from decimal import Decimal, InvalidOperation # For accurate monetary comparisons
 from celery import shared_task
 from django.conf import settings
@@ -1016,6 +1017,11 @@ def call_getbills_api(fin_year=None):
 
     params = {}
     if fin_year:
+        # Avoid passing two conflicting financial years when an older URL
+        # already contains finYear in its query string.
+        parts = urlsplit(api_url)
+        query = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True) if key.lower() != 'finyear']
+        api_url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
         params["finYear"] = fin_year
 
     headers = {
@@ -1359,7 +1365,7 @@ def invoice_row_to_bill(row):
 
 
 def sync_bills_from_gofrugal(fin_year=None):
-    """Fetch GoFrugal bills and upsert them into the invoice-wise table."""
+    """Create new GoFrugal invoices without changing existing invoices."""
     result = call_getbills_api(fin_year=fin_year)
     if result is None:
         return None
@@ -1369,22 +1375,10 @@ def sync_bills_from_gofrugal(fin_year=None):
     valid_rows = [row for row in mapped_rows if row['invoice_no']]
 
     with transaction.atomic():
-        current_keys = {(row['invoice_no'], row['gst_number']) for row in valid_rows}
-        existing_rows = DueReportInvoiceWise.objects.only('id', 'invoice_no', 'gst_number')
-        if fin_year:
-            # A GetBills response is a snapshot of one financial year. Never
-            # remove rows belonging to a different financial year.
-            existing_rows = existing_rows.filter(tran_year=fin_year)
-        stale_ids = [
-            row.id
-            for row in existing_rows
-            if (row.invoice_no, row.gst_number) not in current_keys
-        ]
-        if stale_ids:
-            DueReportInvoiceWise.objects.filter(id__in=stale_ids).delete()
-
+        # GetBills may return an empty or incomplete snapshot. Missing bills
+        # must never cause automatic deletion of local invoices or their history.
         for row in valid_rows:
-            DueReportInvoiceWise.objects.update_or_create(
+            DueReportInvoiceWise.objects.get_or_create(
                 invoice_no=row['invoice_no'],
                 gst_number=row['gst_number'],
                 defaults=row,
@@ -1395,6 +1389,11 @@ def sync_bills_from_gofrugal(fin_year=None):
 
 def current_financial_year():
     """Return the current April-to-March financial year in TrueBooks format."""
+    configured = getattr(settings, 'GOFRUGAL_FINANCIAL_YEAR', '').strip()
+    if configured:
+        if not re.fullmatch(r'\d{4}_\d{4}', configured) or int(configured[5:]) != int(configured[:4]) + 1:
+            raise ValueError('GOFRUGAL_FINANCIAL_YEAR must use consecutive years, for example 2026_2027.')
+        return configured
     today = timezone.localdate()
     start_year = today.year if today.month >= 4 else today.year - 1
     return f'{start_year}_{start_year + 1}'

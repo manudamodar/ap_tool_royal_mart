@@ -103,6 +103,33 @@ const Dashboard = ({ user }) => {
   const [role, setRole] = useState(user.role);
   const fileInputRef = useRef(null);
   const bankFileInputRef = useRef(null);
+  const dueReportImportRef = useRef(null);
+  const [dueReportImportResult, setDueReportImportResult] = useState(null);
+  const [isImportingDueReport, setIsImportingDueReport] = useState(false);
+
+  const importDueReport = async (file) => {
+    if (!file) return;
+    setIsImportingDueReport(true);
+    setDueReportImportResult(null);
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      const csrf = document.cookie.split('; ').find((part) => part.startsWith('csrftoken='))?.split('=').slice(1).join('=');
+      const response = await fetch('/api/rest/payable/due-report/import/', {
+        method: 'POST', headers: { 'X-CSRFToken': decodeURIComponent(csrf || '') }, body: form,
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Import failed.');
+      setDueReportImportResult(data);
+      showNotification(`Import complete: ${data.created} created, ${data.updated} updated, ${data.skipped_count} skipped.`, data.skipped_count ? 'warning' : 'success');
+      if (isDueReportModalOpen) fetchDueReport({ notify: false, page: 1 });
+    } catch (error) {
+      showNotification(error.message || 'Unable to import due report.', 'error');
+    } finally {
+      setIsImportingDueReport(false);
+      if (dueReportImportRef.current) dueReportImportRef.current.value = '';
+    }
+  };
 
   // State for tracking upload progress
   const [isUploading, setIsUploading] = useState(false);
@@ -1420,6 +1447,45 @@ const Dashboard = ({ user }) => {
 
       {renderContent()}
 
+      {user.is_superuser && (
+        <section aria-labelledby="historical-import-title" style={{ marginTop: '2.5rem', padding: 'clamp(1.25rem, 3vw, 2rem)', background: 'var(--background-secondary)', border: '1px solid var(--card-border)', borderRadius: '12px' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '1.5rem' }}>
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: '1rem', flex: '1 1 320px' }}>
+              <div aria-hidden="true" style={{ width: '48px', height: '48px', flexShrink: 0, display: 'grid', placeItems: 'center', borderRadius: '12px', background: 'var(--primary-accent-light)', color: 'var(--primary-accent)' }}>
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M12 18v-7m-3 3 3-3 3 3"/></svg>
+              </div>
+              <div>
+                <div style={{ fontSize: '0.7rem', fontWeight: 800, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--primary-accent)', marginBottom: '5px' }}>Superuser access</div>
+                <h2 id="historical-import-title" style={{ margin: 0, fontSize: '1.1rem', color: 'var(--text-primary)' }}>Import previous-year bills</h2>
+                <p style={{ margin: '7px 0 0', maxWidth: '570px', fontSize: '0.9rem', lineHeight: 1.5, color: 'var(--text-secondary)' }}>Upload an Excel file exported from Due Report. Missing bills will be added, and blank fields in existing bills will be filled.</p>
+              </div>
+            </div>
+            <button type="button" disabled={isImportingDueReport} onClick={() => dueReportImportRef.current?.click()} style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '8px', padding: '11px 17px', border: 0, borderRadius: '8px', background: 'var(--primary-accent)', color: '#fff', fontSize: '0.9rem', fontWeight: 700, cursor: isImportingDueReport ? 'wait' : 'pointer', opacity: isImportingDueReport ? 0.7 : 1 }}>
+              <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 16V4m-4 4 4-4 4 4M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg>
+              {isImportingDueReport ? 'Importing…' : 'Choose Excel file'}
+            </button>
+          </div>
+          <input ref={dueReportImportRef} type="file" accept=".xlsx" style={{ display: 'none' }} onChange={(event) => importDueReport(event.target.files?.[0])} />
+          {dueReportImportResult && (
+            <div role="status" style={{ marginTop: '1.5rem', padding: '1rem', borderRadius: '9px', background: 'var(--card-background)', border: '1px solid var(--card-border)' }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'baseline', justifyContent: 'space-between', gap: '8px', marginBottom: '12px' }}>
+                <strong style={{ color: 'var(--text-primary)', fontSize: '0.9rem' }}>Import complete</strong>
+                <span style={{ color: 'var(--text-secondary)', fontSize: '0.8rem' }}>Financial year {dueReportImportResult.previous_financial_year}</span>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))', gap: '8px' }}>
+                {[['Created', dueReportImportResult.created], ['Updated', dueReportImportResult.updated], ['Unchanged', dueReportImportResult.unchanged], ['Skipped', dueReportImportResult.skipped_count]].map(([label, count]) => (
+                  <div key={label} style={{ padding: '10px 12px', borderRadius: '7px', background: 'var(--background-secondary)' }}>
+                    <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>{label}</div>
+                    <div style={{ marginTop: '3px', fontWeight: 800, fontSize: '1.1rem', color: label === 'Skipped' && count ? 'var(--warning)' : 'var(--text-primary)' }}>{count}</div>
+                  </div>
+                ))}
+              </div>
+              {dueReportImportResult.skipped_count > 0 && <details style={{ marginTop: '12px', color: 'var(--text-secondary)', fontSize: '0.85rem' }}><summary style={{ color: 'var(--primary-accent)', cursor: 'pointer', fontWeight: 700 }}>View skipped rows ({dueReportImportResult.skipped_count})</summary><ul style={{ maxHeight: '180px', overflowY: 'auto', paddingLeft: '20px' }}>{dueReportImportResult.skipped.map((item, index) => <li key={index} style={{ marginBottom: '5px' }}>Row {item.row}: {item.reason}</li>)}</ul></details>}
+            </div>
+          )}
+        </section>
+      )}
+
       <div style={{
         marginTop: '4rem',
         display: 'flex',
@@ -1645,7 +1711,10 @@ const Dashboard = ({ user }) => {
                 <h2 style={{ margin: 0, color: 'var(--text-primary)', fontSize: '17px', lineHeight: '22px' }}>Due Report</h2>
                 <span style={{ color: 'var(--text-secondary)', fontSize: '12px', whiteSpace: 'nowrap' }}>{dueReportPagination.total_items} invoices · reconciled first</span>
               </div>
-              <button onClick={() => setIsDueReportModalOpen(false)} aria-label="Close due report" style={{ width: '26px', height: '26px', padding: 0, border: 0, background: 'transparent', color: 'var(--text-secondary)', fontSize: '20px', lineHeight: '24px', cursor: 'pointer' }}>×</button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <a href="/api/rest/payable/due-report/export/" title="Download all due-report invoices, regardless of filters" style={{ padding: '5px 10px', fontSize: '12px', borderRadius: '4px', background: 'var(--primary-accent)', color: '#fff', textDecoration: 'none', fontWeight: 600 }}>Export report</a>
+                <button onClick={() => setIsDueReportModalOpen(false)} aria-label="Close due report" style={{ width: '26px', height: '26px', padding: 0, border: 0, background: 'transparent', color: 'var(--text-secondary)', fontSize: '20px', lineHeight: '24px', cursor: 'pointer' }}>×</button>
+              </div>
             </div>
             <div style={{ minHeight: '31px', display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'nowrap', marginBottom: '5px' }}>
               <input

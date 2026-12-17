@@ -5,6 +5,7 @@ import msal
 import logging
 import requests
 import base64
+import io
 from decimal import Decimal, InvalidOperation
 from django.conf import settings
 from django.shortcuts import redirect
@@ -12,10 +13,13 @@ from django.http import JsonResponse, HttpResponse
 from django.urls import reverse
 from django.contrib.auth import login, logout
 from django.contrib.auth.models import User
+from django.contrib.admin.models import LogEntry, ADDITION, CHANGE
+from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
 from django.db.models import Case, IntegerField, Q, Value, When
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.csrf import ensure_csrf_cookie
 from django.core.files.storage import FileSystemStorage
 from django.core.paginator import Paginator, EmptyPage, PageNotAnInteger
 from .models import (
@@ -30,7 +34,7 @@ from .models import (
     PaymentFileInvoice,
     PaymentFileReviewEvent,
 )
-from .tasks import invoice_row_to_bill, process_ocr_batch
+from .tasks import current_financial_year, invoice_row_to_bill, process_ocr_batch
 from .payment_file_service import calculate_payment_amount_details, create_payment_file_record, build_payment_file_rows, generate_payment_file_content, generate_payment_file_xlsx
 from .master_data_utils import get_active_cash_discount_master
 from .truebooks_payment_service import approve_bill, create_central_payment, TrueBooksPaymentError
@@ -38,6 +42,163 @@ from .ap_review_service import compare_bank_file
 from .reconciliation_service import build_bill_lookup, match_bill, apply_reconciliation, sync_due_report_invoice_reconciliation
 
 logger = logging.getLogger(__name__)
+
+# GoFrugal fields persisted in the invoice-wise table. Workflow and OCR fields
+# are intentionally excluded from the due-report download.
+GOFRUGAL_EXPORT_COLUMNS = (
+    ('tranYear', 'tran_year'), ('branchCode', 'branch_code'), ('branchName', 'location_name'),
+    ('voucherNo', 'voucher_no'), ('partyName', 'supplier_name'), ('partyCode', 'party_code'),
+    ('partyGSTNo', 'gst_number'), ('invoiceNo', 'invoice_no'), ('billRefNo', 'ref_no'),
+    ('voucherDate', 'bill_voucher_date'), ('billDate', 'bill_date'), ('invoiceDate', 'invoice_date'),
+    ('voucherAmount', 'bill_amount'), ('payable', 'payable'), ('expenseLedger', 'expense_ledger'),
+    ('goodsValue', 'goods_value'), ('taxAmount', 'tax_amount'), ('taxCode', 'tax_code'),
+    ('taxType', 'tax_type'), ('tdsAmount', 'tds_amount'), ('tdsSection', 'tds_section'),
+    ('discAmount', 'disc_amount'), ('amountAdjusted', 'amount_adjusted'),
+    ('balanceAmount', 'balance_amount'), ('pendingAdjAmt', 'pending_adj_amt'),
+    ('netBalance', 'net_balance'), ('dueDays', 'no_of_days'), ('dueDate', 'due_date'),
+    ('overDueDays', 'over_due_days'), ('priorDate', 'prior_date'), ('groupName', 'group_name'),
+    ('voucherType', 'voucher_type'), ('msmeType', 'msme_type'), ('partyContact', 'party_contact'),
+    ('payMode', 'pay_mode'), ('otherCharges', 'other_charges'), ('paymentStatus', 'payment_status'),
+    ('transactionLink', 'transaction_link'), ('emailId', 'email_id'), ('billUniqueId', 'bill_unique_id'),
+)
+
+
+def export_due_report(request):
+    if request.method != 'GET':
+        return JsonResponse({'error': 'Method not allowed'}, status=405)
+    if not request.user.is_authenticated:
+        return JsonResponse({'error': 'Unauthorized'}, status=401)
+
+    from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
+
+    workbook = Workbook(write_only=True)
+    sheet = workbook.create_sheet('Due Report')
+    sheet.append([header for header, _ in GOFRUGAL_EXPORT_COLUMNS])
+    fields = [field for _, field in GOFRUGAL_EXPORT_COLUMNS]
+    for values in DueReportInvoiceWise.objects.order_by('id').values_list(*fields).iterator(chunk_size=1000):
+        # Excel must treat upstream text as text, including invoice numbers and
+        # values starting with formula characters.
+        cells = []
+        for value in values:
+            cell = WriteOnlyCell(sheet, value=value)
+            if isinstance(value, str):
+                cell.data_type = 's'
+            cells.append(cell)
+        sheet.append(cells)
+    output = io.BytesIO()
+    workbook.save(output)
+    response = HttpResponse(output.getvalue(), content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    response['Content-Disposition'] = 'attachment; filename="due_report.xlsx"'
+    return response
+
+
+def import_due_report(request):
+    if not request.user.is_authenticated:
+        return JsonResponse({'error': 'Unauthorized'}, status=401)
+    if not request.user.is_superuser:
+        return JsonResponse({'error': 'Only superusers can import due reports.'}, status=403)
+    if request.method != 'POST':
+        return JsonResponse({'error': 'Method not allowed'}, status=405)
+    uploaded = request.FILES.get('file')
+    if not uploaded or not uploaded.name.lower().endswith('.xlsx'):
+        return JsonResponse({'error': 'Upload an .xlsx file exported from Due Report.'}, status=400)
+    if uploaded.size > 15 * 1024 * 1024:
+        return JsonResponse({'error': 'File exceeds the 15 MB limit.'}, status=400)
+
+    from openpyxl import load_workbook
+    try:
+        workbook = load_workbook(uploaded, read_only=True, data_only=False)
+        sheet = workbook.active
+        rows = sheet.iter_rows()
+        first_row = next(rows, None)
+        headers = [cell.value for cell in first_row] if first_row else None
+        expected = [column for column, _ in GOFRUGAL_EXPORT_COLUMNS]
+        if not headers or list(headers) != expected:
+            workbook.close()
+            return JsonResponse({'error': 'Columns must match the exported Due Report workbook exactly.'}, status=400)
+        current = current_financial_year()
+        previous_year = f'{int(current[:4]) - 1}_{int(current[:4])}'
+        records = []
+        for row_number, cells in enumerate(rows, start=2):
+            values = [cell.value for cell in cells]
+            if all(value is None or (isinstance(value, str) and not value.strip()) for value in values):
+                continue
+            if len(records) >= 50000:
+                raise ValueError('Workbook exceeds 50,000 rows.')
+            if any(cell.data_type == 'f' for cell in cells):
+                raise ValueError(f'Row {row_number}: formulas are not supported.')
+            record = {field: value for (_, field), value in zip(GOFRUGAL_EXPORT_COLUMNS, values)}
+            for field, value in record.items():
+                if isinstance(value, str):
+                    record[field] = value.strip() or None
+            records.append((row_number, record))
+        workbook.close()
+    except Exception as exc:
+        logger.warning('Invalid due report import workbook: %s', exc)
+        message = str(exc) if isinstance(exc, ValueError) else 'Unable to read workbook. Check the exported format.'
+        return JsonResponse({'error': message}, status=400)
+
+    updated = created = unchanged = 0
+    skipped = []
+    seen = set()
+    content_type = ContentType.objects.get_for_model(DueReportInvoiceWise)
+    with transaction.atomic():
+        for row_number, record in records:
+            year = str(record.get('tran_year') or '').strip()
+            invoice = str(record.get('invoice_no') or '').strip()
+            gst = str(record.get('gst_number') or '').strip().upper()
+            if year != previous_year:
+                skipped.append({'row': row_number, 'reason': f'Financial year must be {previous_year}.'})
+                continue
+            if not invoice or not gst:
+                skipped.append({'row': row_number, 'reason': 'Invoice number and vendor GST are required.'})
+                continue
+            if len(gst) > 15:
+                skipped.append({'row': row_number, 'reason': 'Vendor GST exceeds 15 characters.'})
+                continue
+            invalid_number = next((field for field in ('branch_code', 'party_code') if record.get(field) not in (None, '') and not re.fullmatch(r'\d+', str(record[field]))), None)
+            if invalid_number:
+                skipped.append({'row': row_number, 'reason': f'{invalid_number} must be a non-negative whole number.'})
+                continue
+            key = (invoice, gst)
+            if key in seen:
+                skipped.append({'row': row_number, 'reason': 'Duplicate invoice and GST in workbook.'})
+                continue
+            seen.add(key)
+            record.update(invoice_no=invoice, gst_number=gst, tran_year=year)
+            existing = list(DueReportInvoiceWise.objects.select_for_update().filter(invoice_no=invoice, gst_number__iexact=gst)[:2])
+            if len(existing) > 1 or (existing and existing[0].tran_year != previous_year):
+                skipped.append({'row': row_number, 'reason': 'Invoice and GST already exist under another or unknown financial year.'})
+                continue
+            if existing:
+                target = existing[0]
+                changes = {}
+                for field, value in record.items():
+                    if field in ('invoice_no', 'gst_number', 'tran_year') or value in (None, ''):
+                        continue
+                    old = getattr(target, field)
+                    if old is None or old == '':
+                        changes[field] = {'old': old, 'new': str(value)}
+                        setattr(target, field, value)
+                if not changes:
+                    unchanged += 1
+                    continue
+                target.save(update_fields=list(changes))
+                updated += 1
+                action = CHANGE
+            else:
+                target = DueReportInvoiceWise.objects.create(**record)
+                changes = {field: {'old': None, 'new': str(value)} for field, value in record.items() if value not in (None, '')}
+                created += 1
+                action = ADDITION
+            LogEntry.objects.create(
+                user_id=request.user.pk, content_type_id=content_type.pk, object_id=str(target.pk),
+                object_repr=str(target)[:200], action_flag=action,
+                change_message=json.dumps({'source': 'previous_year_due_report_import', 'changes': changes}),
+            )
+    return JsonResponse({'previous_financial_year': previous_year, 'created': created, 'updated': updated,
+                         'unchanged': unchanged, 'skipped_count': len(skipped), 'skipped': skipped})
 
 DECIMAL_REVIEW_FIELDS = {
     'payable_amount': ('Payable amount', 'payable_amount', 'payable_amount'),
@@ -583,6 +744,7 @@ def msal_logout(request):
     logout_url = f"{authority}/oauth2/v2.0/logout?post_logout_redirect_uri={post_logout_redirect_uri}"
     return JsonResponse({"status": "logged_out", "logout_url": logout_url})
 
+@ensure_csrf_cookie
 def get_user_info(request):
     if request.user.is_authenticated:
         try:
@@ -609,6 +771,7 @@ def get_user_info(request):
 
         return JsonResponse({
             "authenticated": True,
+            "is_superuser": request.user.is_superuser,
             "username": request.user.username,
             "role": role,
             "email": request.user.email,
@@ -1977,3 +2140,4 @@ def download_payment_file(request, payment_file_id):
     response = HttpResponse(file_content, content_type=content_type)
     response['Content-Disposition'] = f'attachment; filename="{filename}"'
     return response
+

@@ -23,3 +23,4 @@ class DecimalReviewTests(SimpleTestCase):
                        'due_report': {'goods_value': '100', 'tax_amount': '20'}},
         })
         self.assertEqual(_reconciliation_error_summary(row)[1], [])
+

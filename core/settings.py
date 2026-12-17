@@ -97,6 +97,9 @@ USE_I18N = True
 USE_TZ = True
 
 STATIC_URL = '/static/'
+# Destination used by `python manage.py collectstatic` in deployments.
+# This directory is generated at deploy time and is excluded from Git.
+STATIC_ROOT = os.path.join(BASE_DIR, 'staticfiles')
 STATICFILES_DIRS = [
     os.path.join(BASE_DIR, 'frontend', 'build', 'static'),
     os.path.join(BASE_DIR, 'frontend', 'build'),
@@ -141,6 +144,7 @@ DATA_UPLOAD_MAX_NUMBER_FILES = 1000  # Allow uploading large folders (default is
 
 # GoFrugal GetBills API configuration. The token is sent as X-Auth-Token.
 EXTERNAL_GETBILLS_URL = os.environ.get('EXTERNAL_GETBILLS_URL', '').strip()
+GOFRUGAL_FINANCIAL_YEAR = os.environ.get('GOFRUGAL_FINANCIAL_YEAR', '').strip()
 EXTERNAL_GETBILLS_TOKEN = os.environ.get('EXTERNAL_GETBILLS_TOKEN', '').strip()
 EXTERNAL_GETBILLS_CONNECT_TIMEOUT_SECONDS = int(os.environ.get('EXTERNAL_GETBILLS_CONNECT_TIMEOUT_SECONDS', '15'))
 EXTERNAL_GETBILLS_READ_TIMEOUT_SECONDS = int(os.environ.get('EXTERNAL_GETBILLS_READ_TIMEOUT_SECONDS', '600'))
