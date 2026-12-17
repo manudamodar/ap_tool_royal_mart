@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation
 
 import pandas as pd
 
-from .payment_file_service import build_payment_file_rows
+from .payment_file_service import build_payment_file_rows, payment_mode_for_ifsc
 
 
 def _header(value):
@@ -107,7 +107,7 @@ def _icici_bank_row(row):
 
 def _icici_expected_row(row, payment_date):
     return {
-        'product_type': 'pab_vendor', 'mode': 'neft',
+        'product_type': 'pab_vendor', 'mode': _string(payment_mode_for_ifsc('ICICI', row.get('ifsc_code'))),
         'beneficiary_name': _beneficiary(row.get('bnf_name') or row.get('supplier_name'), strip_gstin=True),
         'account_number': _account(row.get('account_number')),
         'ifsc': _string(row.get('ifsc_code')),

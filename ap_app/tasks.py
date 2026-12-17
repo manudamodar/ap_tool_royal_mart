@@ -6,6 +6,7 @@ import re
 import requests
 import uuid
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from datetime import datetime
 from decimal import Decimal, InvalidOperation # For accurate monetary comparisons
 from celery import shared_task
 from django.conf import settings
@@ -50,6 +51,45 @@ def _grounded_tax_summary(text):
         return None
     return {'taxable_value': str(goods), 'total_cgst': str(cgst), 'total_sgst': str(sgst),
             'total_tax': str(tax), 'invoice_total': str(total), 'amount_due': str(total)}
+
+
+def _grounded_reordered_tax_summary(text):
+    """Recognize OCR that places a tax table's total before its Total label."""
+    text = text or ''
+    heading = re.search(r'(?i)\bTAXABLE\s+VALUE\b[\s\S]{0,150}\bCENTRAL\s+TAX\b[\s\S]{0,80}\bSTATE\s+TAX\b', text)
+    if not heading:
+        return None
+    section = text[heading.start():]
+    total = re.search(r'(?im)^\s*([\d,]+\.\d{2})\s*\n\s*([\d,]+\.\d{2})\s*\n\s*([\d,]+\.\d{2})\s*\n\s*Total\s*$', section)
+    grand = re.search(r'(?im)\bRound\s*off\s*:?\s*(-?[\d,]+(?:\.\d+)?)\s+Total\s*[:₹]?\s*([\d,]+(?:\.\d+)?)', text)
+    if not total or not grand:
+        return None
+    cgst, sgst, goods = [Decimal(value.replace(',', '')) for value in total.groups()]
+    rounding, payable = [Decimal(value.replace(',', '')) for value in grand.groups()]
+    if abs(goods + cgst + sgst + rounding - payable) > Decimal('1.00'):
+        return None
+    tax = cgst + sgst
+    # Some OCR layouts place the tax amount column after the tax-in-words
+    # paragraph. Use its printed final amount only if it agrees with CGST+SGST.
+    after_total = section[total.end():]
+    tax_column = re.search(r'(?is)\bAmount\s*\n((?:\s*[\d,]+\.\d{2}\s*\n){2,})', after_total)
+    if tax_column:
+        amounts = re.findall(r'[\d,]+\.\d{2}', tax_column.group(1))
+        printed_tax = Decimal(amounts[-1].replace(',', ''))
+        if abs(printed_tax - tax) <= Decimal('0.01'):
+            tax = printed_tax
+    return {'taxable_value': str(goods), 'total_cgst': str(cgst), 'total_sgst': str(sgst),
+            'total_tax': str(tax), 'round_off': str(rounding), 'invoice_total': str(payable), 'amount_due': str(payable)}
+
+
+def _invoice_date_from_ocr(text):
+    match = re.search(r'(?i)\binvoice\s*date\s*[:#-]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{4})\b', text or '')
+    if not match:
+        return None
+    try:
+        return datetime.strptime(match.group(1).replace('-', '/'), '%d/%m/%Y').date().isoformat()
+    except ValueError:
+        return None
 
 
 def _summary_values_in_ocr(summary, text):
@@ -853,7 +893,7 @@ Now analyze this invoice text:
             rounding = number(summary.get('round_off')) or 0
             return abs(goods + tax + charges + rounding - total)
 
-        grounded_summary = _grounded_tax_summary(extracted_text)
+        grounded_summary = _grounded_tax_summary(extracted_text) or _grounded_reordered_tax_summary(extracted_text)
         if grounded_summary:
             invoice_json.update(grounded_summary)
             logger.info('Used OCR-grounded HSN totals and grand total for %s', file_path)
@@ -960,7 +1000,7 @@ Now analyze this invoice text:
 
         date_value = str(invoice_json.get("date") or "")
         date_match = re.search(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b", date_value)
-        invoice_date = f"{date_match.group(3)}-{date_match.group(2).zfill(2)}-{date_match.group(1).zfill(2)}" if date_match else None
+        invoice_date = _invoice_date_from_ocr(extracted_text) or (f"{date_match.group(3)}-{date_match.group(2).zfill(2)}-{date_match.group(1).zfill(2)}" if date_match else None)
         hsn_codes = []
         for item in items:
             code = _normalize_whitespace(item.get("hsn_sac"))

@@ -377,6 +377,18 @@ def calculate_payment_amount_details(row, master_record=_DISCOUNT_MASTER_NOT_PRO
     }
 
 
+def payment_mode_for_ifsc(payment_type, ifsc_code):
+    """Select the bank transfer mode from the beneficiary's IFSC."""
+    ifsc = re.sub(r'\s+', '', str(ifsc_code or '')).upper()
+    if not re.fullmatch(r'[A-Z]{4}0[A-Z0-9]{6}', ifsc):
+        return None
+    if payment_type == 'ICICI' and ifsc.startswith('ICIC'):
+        return 'FT'
+    if payment_type == 'SBI' and ifsc.startswith('SBIN'):
+        return 'DCR'
+    return 'NEFT'
+
+
 def build_payment_file_rows(payment_type, invoice_rows, overrides=None):
     rows = []
     overrides = overrides or {}
@@ -398,6 +410,7 @@ def build_payment_file_rows(payment_type, invoice_rows, overrides=None):
 
         gst = row_override.get('gst_number', row.gst_number) or ''
         name = row_override.get('supplier_name', row.supplier_name) or ''
+        ifsc_code = row_override.get('ifsc_code', bank_details.get('ifsc_code'))
         rows.append({
             'id': row.id,
             'invoice_no': row_override.get('invoice_no', row.invoice_no),
@@ -406,7 +419,8 @@ def build_payment_file_rows(payment_type, invoice_rows, overrides=None):
             'beneficiary_name': row_override.get('beneficiary_name', bank_details.get('account_holder_name') or name),
             'bank_name': row_override.get('bank_name', bank_details.get('bank_name')),
             'account_number': row_override.get('account_number', bank_details.get('account_number')),
-            'ifsc_code': row_override.get('ifsc_code', bank_details.get('ifsc_code')),
+            'ifsc_code': ifsc_code,
+            'payment_mode': payment_mode_for_ifsc(payment_type, ifsc_code),
             'branch_name': row_override.get('branch_name', bank_details.get('branch_name')),
             'vendor_bank': row_override.get('vendor_bank', bank_details.get('vendor_bank')),
             'phone': row_override.get('phone', bank_details.get('phone')),
@@ -444,7 +458,7 @@ def _build_row_values(payment_type, invoice_row, debit_account, payment_ref, dat
 
     if payment_type == 'SBI':
         return [
-            'NEFT',                                    # TYPE
+            payment_mode_for_ifsc(payment_type, r.get('ifsc_code')) or '',  # TYPE
             amount_num,                                # AMT
             date_str,                                  # DATE
             debit_account,                             # DEBIT ACCOUNT NUMBER
@@ -462,7 +476,7 @@ def _build_row_values(payment_type, invoice_row, debit_account, payment_ref, dat
     else:  # ICICI
         return [
             'PAB_VENDOR',                              # PYMT_PROD_TYPE_CODE
-            'NEFT',                                    # PYMT_MODE
+            payment_mode_for_ifsc(payment_type, r.get('ifsc_code')) or '',  # PYMT_MODE
             debit_account,                             # DEBIT_ACC_NO
             r.get('bnf_name') or r.get('supplier_name') or '',  # BNF_NAME
             r.get('account_number') or '',             # BENE_ACC_NO

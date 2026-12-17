@@ -2891,7 +2891,7 @@ const Dashboard = ({ user }) => {
                         const dateStr = `${String(today.getDate()).padStart(2,'0')}-${String(today.getMonth()+1).padStart(2,'0')}-${today.getFullYear()}`;
                         const cols = isICICI ? [
                           { label: 'PYMT_PROD_TYPE_CODE', get: () => 'PAB_VENDOR' },
-                          { label: 'PYMT_MODE',           get: () => 'NEFT' },
+                          { label: 'PYMT_MODE',           get: row => row.payment_mode || 'Check IFSC' },
                           { label: 'DEBIT_ACC_NO',        get: () => '' },
                           { label: 'BNF_NAME',            get: row => row.bnf_name || row.supplier_name || '—' },
                           { label: 'BENE_ACC_NO',         get: row => row.account_number || '—' },
@@ -2910,7 +2910,7 @@ const Dashboard = ({ user }) => {
                           { label: 'ADDL_INFO4',          get: () => '' },
                           { label: 'ADDL_INFO5',          get: () => '' },
                         ] : [
-                          { label: 'TYPE',                            get: () => 'NEFT' },
+                          { label: 'TYPE',                            get: row => row.payment_mode || 'Check IFSC' },
                           { label: 'AMT',                             get: row => { const n = parseFloat(row.amount); return Number.isFinite(n) ? n.toFixed(2) : '—'; }, align: 'right' },
                           { label: 'DATE',                            get: () => dateStr },
                           { label: 'DEBIT ACCOUNT NUMBER',            get: () => '' },
